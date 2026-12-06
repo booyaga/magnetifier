@@ -52,7 +52,7 @@ from post import PostJob, PostWorker
 from store import ACTIVE, ALL_DECISIONS, IN_TRANSMISSION, UNTRIED, KnownHashes, Store, Stored  # noqa: F401
 from transmission import Transmission, TransmissionError
 
-__version__ = "0.2.1"
+__version__ = "0.2.2"
 
 # Decisions for which a torrent's info dict is kept in the store (a rule took it).
 KEEP_INFO = {"pending", "queued", "waiting"}
@@ -208,23 +208,22 @@ class Pusher:
         if now - self.last_poll < interval:
             return
         self.last_poll = now
-        ids = list(self.watched)
         try:
-            found = {int(t["id"]): t for t in self.tr.get(ids, TR_FIELDS)}
+            rows = self.tr.get([w.torrent.infohash for w in self.watched.values()], TR_FIELDS)
             self.last_error = ""
         except TransmissionError as e:
             self.last_error = str(e)
             self.log.event("error", where="tick", error=str(e))
             return
-        for tid in ids:
+        by_hash = {str(t.get("hashString") or "").lower(): t for t in rows}
+        self._renumber(by_hash)
+        for tid in list(self.watched):
             w = self.watched.get(tid)
             if w is None:
                 continue
-            t = found.get(tid)
+            t = by_hash.get(w.torrent.infohash.lower())
             if t is None:
-                self.counts["gone"] += 1
-                self.store.set_decision(w.torrent.infohash, "gone", rule=w.rule.name)
-                self.log.event("gone", hash=w.torrent.infohash, name=w.torrent.name, rule=w.rule.name, tr_id=tid)
+                self._mark_gone(tid, w)
                 del self.watched[tid]
                 continue
             try:
@@ -237,6 +236,40 @@ class Pusher:
             except TransmissionError as e:
                 self.last_error = str(e)
                 self.log.event("error", hash=w.torrent.infohash, name=w.torrent.name, tr_id=tid, error=str(e))
+
+    def _mark_gone(self, tid: int, w: Watched) -> None:
+        """Transmission no longer has it (someone removed it there). The caller drops it from the watch list."""
+        self.counts["gone"] += 1
+        self.store.set_decision(w.torrent.infohash, "gone", rule=w.rule.name)
+        self.log.event("gone", hash=w.torrent.infohash, name=w.torrent.name, rule=w.rule.name, tr_id=tid)
+
+    def _renumber(self, by_hash: dict[str, dict]) -> None:
+        """Transmission numbers its torrents per session, so after it restarts a torrent we
+        watch can carry a new id. Re-keys the watch list by what Transmission reports now;
+        the torrents are matched by infohash."""
+        moves = {}
+        for tid, w in self.watched.items():
+            t = by_hash.get(w.torrent.infohash.lower())
+            if t is not None and int(t["id"]) != tid:
+                moves[tid] = int(t["id"])
+        if not moves:
+            return
+        kept = {moves[tid]: w for tid, w in self.watched.items() if tid in moves}
+        gone = []
+        for tid, w in self.watched.items():
+            if tid in moves:
+                continue
+            if tid in kept:         # its old number now belongs to a live torrent: it is not in Transmission
+                gone.append((tid, w))
+            else:
+                kept[tid] = w
+        self.watched = kept
+        for old, new in moves.items():
+            w = kept[new]
+            self.store.set_tr_id(w.torrent.infohash, new)
+            self.log.event("renumbered", hash=w.torrent.infohash, name=w.torrent.name, old_tr_id=old, tr_id=new)
+        for tid, w in gone:
+            self._mark_gone(tid, w)
 
     def _tick_pending(self, tid: int, w: Watched, t: dict, now: float) -> None:
         if float(t.get("metadataPercentComplete", 0)) >= 1 and t.get("files"):

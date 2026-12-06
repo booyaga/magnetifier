@@ -67,7 +67,8 @@ class Transmission:
             return int(res["torrent-duplicate"]["id"]), True
         raise TransmissionError("unexpected torrent-add reply")
 
-    def get(self, ids: list[int] | None, fields: list[str]) -> list[dict]:
+    def get(self, ids: list[int | str] | None, fields: list[str]) -> list[dict]:
+        """ids may be Transmission's per-session numbers or infohashes (hex); None means every torrent."""
         args: dict = {"fields": fields}
         if ids is not None:
             args["ids"] = ids

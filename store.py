@@ -127,6 +127,11 @@ class Store:
              json.dumps(post, ensure_ascii=False) if post is not None else None, now, infohash))
         self._dirty += 1
 
+    def set_tr_id(self, infohash: str, tr_id: int) -> None:
+        """Transmission numbers its torrents per session; after it restarts the same torrent can carry a new id."""
+        self.db.execute("UPDATE torrents SET tr_id=?, updated_at=? WHERE infohash=?", (tr_id, int(time.time()), infohash))
+        self._dirty += 1
+
     def set_info(self, infohash: str, info: bytes, files: list[tuple[str, int]] | None = None) -> None:
         if files is not None:
             self.db.execute("UPDATE torrents SET info=?, files=?, size=?, nfiles=? WHERE infohash=?",

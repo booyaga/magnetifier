@@ -37,13 +37,14 @@ downloader of its own, so that not even Transmission is needed. The
 order and the reasoning are in `DESIGN.md`; the rules for working on it
 are in `AGENTS.md`. Contributions are wanted, and `AGENTS.md` says how.
 
-State of the project (version 0.2.1): working, tested with 151 unit tests,
-an end-to-end run against a fake Transmission, the page in a browser, and
-real crawls of the DHT (a night of crawling on a home line fetched about
-ten thousand torrents with their file lists; a quarter were blocked by the
-shipped blacklist). It has not yet run against a real Transmission, and it
-has not yet lived on a Linux box; both are next. Python 3.11 or newer,
-standard library only. MIT license.
+State of the project (version 0.2.2): working, tested with 153 unit tests,
+an end-to-end run against a fake Transmission, the page in a browser, real
+crawls of the DHT (a night of crawling on a home line fetched about ten
+thousand torrents with their file lists; a quarter were blocked by the
+shipped blacklist), and a first run against a real Transmission (4.1.4 on
+Windows: two official torrents went from the rules through Transmission
+into their destination folders). It has not yet lived on a Linux box; that
+is next. Python 3.11 or newer, standard library only. MIT license.
 
 ## Layout
 
@@ -59,7 +60,7 @@ webui.py                the page's JSON API, served by `run`
 web/index.html          the page (one file, no build step)
 rules.example.toml      the example settings and rules; copied to rules.toml on the first run (rules.toml is yours and not in Git)
 fixtures/sample.jsonl   eleven made-up torrents (fake hashes) for the tests and the fakes
-tests/                  unit tests:  python -m unittest discover -s tests   (151 tests, ~11 s)
+tests/                  unit tests:  python -m unittest discover -s tests   (153 tests, ~11 s)
 tools/fake_transmission.py  a stand-in for Transmission's RPC that "downloads" to a folder
 tools/fake_firehose.py  publishes a JSON-lines file over ZeroMQ, like magnetico would
 tools/e2e.py            fake feed -> magnetifier -> fake Transmission -> files on disk, checks everything
@@ -182,6 +183,32 @@ By hand, the same steps are:
 On Windows, the first `run` may bring up a Windows Firewall prompt for
 Python because the crawler opens a UDP socket, and one for Transmission.
 
+### Transmission
+
+Two settings in Transmission's `settings.json` turned out to matter. Both
+were found on the first real run (Transmission 4.1.4 on Windows; the Linux
+daemon runs the same code):
+
+- Keep `peer-port` fixed. With `peer-port-random-on-start`, the GUI client
+  ended up with its DHT/uTP socket on another port than the peer port and
+  found no peers through the DHT at all. `install.ps1` writes a fixed port
+  (51424; `-PeerPort` changes it). The daemon's default is fixed already.
+- Write `"bind-address-ipv6": "::"` out. Left unset, Transmission 4.1 binds
+  its web requests (tracker announces, web seeds) to the computer's global
+  IPv6 address. Where the router advertises IPv6 that does not reach the
+  internet (Windows then shows "IPv6: no network access"), every tracker
+  with an AAAA record and every web seed stalls, while peers over IPv4
+  still work. With `::` the request is free to fall back to IPv4.
+  `install.ps1` writes it; for the daemon add it by hand.
+
+Transmission numbers its torrents per session, so after a restart the same
+torrent can carry another number; magnetifier follows them by infohash and
+logs `renumbered` when that happens. magnetifier's own Transmission on
+Windows is a second instance with its own configuration folder and port; a
+Transmission you already use is left alone. Windows asks once whether
+Transmission may accept connections: allowing it lets peers reach you;
+downloading works either way.
+
 ## The page
 
 Served by `run` on `web` from `rules.toml` (default `0.0.0.0:5190`; `""` or
@@ -238,7 +265,7 @@ good rules stay in force.
 Global options: `-c FILE` (another `rules.toml`), `--db FILE` (another
 store). Every event is one JSON line on stdout (and in `log` if set):
 `start`, `crawler-start`, `crawler-stop`, `blocked`, `match`, `added`,
-`selected`, `dup`, `rejected`, `metadata-timeout`, `gone`, `done`,
+`selected`, `dup`, `rejected`, `metadata-timeout`, `gone`, `renumbered`, `done`,
 `stalled`, `post-start`, `post`, `post-done`, `refetch`, `pruned`, `rules-saved`,
 `rules-reloaded`, `settings-saved`, `history-applied`, `tried-reset`,
 `error`; `seen` for every torrent with `--log-all`. A status line goes to
@@ -374,7 +401,7 @@ let `run --dry-run` go for a while and watch the feed and the Matches tab.
 
 ## What was and was not tested
 
-- Unit tests (151, `tests/`): tokenizer and keywords, the blacklist, file
+- Unit tests (153, `tests/`): tokenizer and keywords, the blacklist, file
   filters and rule evaluation; bencode, magnet and `.torrent` parsing;
   `rules.toml` read/write/reload and refusals; the store and its
   migration; post-processing with real files in temporary folders (moves
@@ -382,11 +409,12 @@ let `run --dry-run` go for a while and watch the feed and the Matches tab.
   attempt per method, multi-part deletion, cleanup); the engine against a
   fake Transmission (metainfo and magnet paths, rejection, `nometa`,
   `done` with and without post-processing, stall, seed mode, `gone`,
-  `dup`, errors, resume after restart, dry-run, log-only rules, the queue,
-  manual pushes, `max_active`, history apply and reset, which torrents
-  keep their info dict and the refetch on a late push, settings and rule
-  writes); every API route; and the crawler's message handling with a
-  fake BEP 9 peer.
+  `dup`, errors, resume after restart, torrents numbered anew by a
+  restarted Transmission, dry-run, log-only rules, the queue, manual
+  pushes, `max_active`, history apply and reset, which torrents keep their
+  info dict and the refetch on a late push, settings and rule writes);
+  every API route; and the crawler's message handling with a fake BEP 9
+  peer.
 - `tools/e2e.py` passes: eleven fixture torrents through the fake feed and
   the shipped rules into the fake Transmission, which writes the files;
   magnetifier moves ISOs and the zip to their routes, extracts the zip,
@@ -402,15 +430,26 @@ let `run --dry-run` go for a while and watch the feed and the Matches tab.
   an overnight one of 8.4 hours with "ask me first" rules (about 19
   torrents a minute fetched with their file lists, a quarter blocked by
   the shipped blacklist, the matches waiting in the queue as they should).
-- Not tested: a real Transmission (the RPC calls follow its spec and were
-  only run against the fake), Linux itself (paths, p7zip, unrar, systemd),
-  a `zmq://` or `sqlite:` feed against a real magnetico, and the refetch
-  of a dropped info dict against the real DHT.
+- A real Transmission (4.1.4, the Windows GUI with its RPC server, set up
+  by `install.ps1 -Transmission`): the Debian 13 netinst and the Doom
+  shareware torrents, injected with `--push`, went through the rules into
+  Transmission, downloaded (Debian from its web seed at 15 MB/s, Doom from
+  one peer), were moved to their destination folders (the ISO by its `iso`
+  route, the 7z archive to the default folder), the 7z extraction failed
+  once for lack of a tool and was noted and left as it is, both torrents
+  were removed from Transmission with their data, and the staging folder
+  was empty afterwards. Before the two settings under "Transmission" were
+  found, the same run sat at 0 bytes for half an hour.
+- Not tested: Linux itself (paths, p7zip, unrar, systemd; `install.sh` has
+  only been read, not run), a `zmq://` or `sqlite:` feed against a real
+  magnetico, the refetch of a dropped info dict against the real DHT, and
+  a Transmission restart under a real run (the renumbering is covered by
+  the unit tests).
 
 ## Not in this version
 
 Hooks for your own scripts, probe-first downloads and archives as
-containers (all in `DESIGN.md`, in that order), the install script, a
-login for the page, notifications, search over the store, a re-upload
+containers (all in `DESIGN.md`, in that order), a login for the page,
+notifications, search over the store, a re-upload
 fingerprint, peer-count rules, a qBittorrent adapter, BitTorrent v2
 torrents (the crawler fetches v1 info dicts).

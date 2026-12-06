@@ -100,11 +100,15 @@ class FakeTransmission:
     def progress(self, tid: int, percent: float) -> None:
         self.torrents[tid]["percent"] = percent
 
+    def renumber(self, mapping: dict[int, int]) -> None:
+        """Pretends Transmission restarted and numbered its torrents anew (old id -> new id)."""
+        self.torrents = {mapping.get(tid, tid): dict(t, id=mapping.get(tid, tid)) for tid, t in self.torrents.items()}
+
     def get(self, ids, fields):
         self._check()
         out = []
         for tid, t in list(self.torrents.items()):
-            if ids is not None and tid not in ids:
+            if ids is not None and tid not in ids and t["hash"] not in ids:
                 continue
             status = 0 if t["paused"] else (6 if t["percent"] >= 1 else 4)
             has = t["metadata"]

@@ -11,7 +11,10 @@
 # Transmission and the archive tools are not installed here; on Debian/Ubuntu:
 #     sudo apt install transmission-daemon p7zip-full unrar
 # and in /etc/transmission-daemon/settings.json (or ~/.config/transmission-daemon/)
-# note "download-dir": that is magnetifier's staging folder.
+# note "download-dir": that is magnetifier's staging folder. Keep "peer-port"
+# fixed (the daemon's default) and, where the network advertises IPv6 that does
+# not reach the internet, set "bind-address-ipv6": "::" so that Transmission 4.1
+# does not tie trackers and web seeds to the dead address (README, "Transmission").
 #
 # Safe to run again: it only creates what is missing.
 set -euo pipefail

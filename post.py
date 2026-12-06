@@ -102,11 +102,13 @@ def extract_archive(path: Path, into: Path, timeout: float) -> tuple[bool, str, 
                    ("7z", seven_cmd)]
     elif kind == "7z":
         methods = [("7z", seven_cmd)]
+    methods = [(name, cmd) for name, cmd in methods if cmd]
+    if not methods:
+        return False, "", f"no tool for {kind} archives (install p7zip / unrar)"
+    created = not into.exists()
     into.mkdir(parents=True, exist_ok=True)
     last = ""
     for name, cmd in methods:
-        if not cmd:
-            continue
         try:
             r = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                timeout=timeout)
@@ -120,7 +122,12 @@ def extract_archive(path: Path, into: Path, timeout: float) -> tuple[bool, str, 
             return True, name, ""
         tail = r.stdout.decode("utf-8", "replace").strip().splitlines()[-3:]
         last = f"{name}: exit {r.returncode}: {' | '.join(t.strip() for t in tail)}"
-    return False, "", last or f"no tool for {kind} archives (install p7zip / unrar)"
+    if created:
+        try:
+            into.rmdir()            # only the empty folder this call made; a partial extraction stays
+        except OSError:
+            pass
+    return False, "", last
 
 
 def unique_path(target: Path, policy: str) -> Path | None:

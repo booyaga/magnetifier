@@ -83,7 +83,9 @@ part of that road.
    kept files by type, discard the rest); all parts of a wanted archive
    selected together; incomplete sets rejected before download; nested
    archives to a set depth.
-4. An install script and a one-folder pack for a Linux box.
+4. An install script for a Linux box and for Windows: done in 0.2.2
+   (`install.sh`, `install.ps1`; a clone plus the script is the pack). What
+   is left of this step is the first run on a Linux box.
 5. **Advanced rules as scripts.** A rule may be a Python function (or a
    file of them) over a documented object: the torrent's name, tokens,
    files with sizes and types, what the store knows about it, and what a
@@ -112,3 +114,15 @@ fingerprint, peer-count rules, BitTorrent v2.
   (anything with "model", "family", "young" or "trap" in the name).
 - A magnet from an outside feed can still download a second of unwanted
   pieces before `files-unwanted` applies; metainfo adds have no window.
+- Transmission numbers its torrents per session. The watch list is keyed
+  by those numbers for the RPC calls, but every poll asks by infohash and
+  re-keys the list when the numbers moved (`renumbered`); the page looks
+  torrents up by hash as well. A torrent whose old number now belongs to
+  another live torrent is `gone`.
+- Transmission 4.1 and the network, learnt on the first real run: with a
+  random peer port the Windows GUI left its DHT/uTP socket on another port
+  than the peer port and found nothing through the DHT; and left unset,
+  `bind-address-ipv6` makes it bind trackers and web seeds to the
+  computer's global IPv6 address, which stalls them where IPv6 is
+  advertised but does not route. Both are settings; the installer writes a
+  fixed port and `"::"` (README, "Transmission").

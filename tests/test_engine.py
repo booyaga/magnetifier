@@ -479,6 +479,44 @@ class InfoDictTests(EngineBase):
         self.assertEqual(locked_during_fetch, [False], "the DHT wait must not block the page or the loop")
 
 
+class RestartTests(EngineBase):
+    """Transmission numbers its torrents per session; after it restarts, the watch list must follow the hashes."""
+
+    def test_renumbered_torrents_are_followed_by_hash(self):
+        tr = FakeTransmission()
+        e = self.engine(tr=tr)
+        t1, m1 = nature()
+        t2 = FX["01"]
+        self.assertEqual((e.handle(t1, m1), e.handle(t2)), ("download", "pending"))
+        self.assertEqual(sorted(e.pusher.watched), [1, 2])
+        tr.renumber({1: 2, 2: 1})       # Transmission came back with the two the other way round
+        force_tick(e)
+        self.assertEqual((e.pusher.watched[2].torrent.infohash, e.pusher.watched[1].torrent.infohash),
+                         (t1.infohash, t2.infohash))
+        self.assertEqual((e.store.get(t1.infohash).tr_id, e.store.get(t2.infohash).tr_id), (2, 1))
+        self.assertEqual((e.store.get(t1.infohash).decision, e.store.get(t2.infohash).decision), ("download", "pending"))
+        self.assertEqual(e.all_counts().get("gone", 0), 0)
+        tr.progress(2, 1.0)             # the renumbered download finishes: Transmission is told under its new number
+        force_tick(e)
+        self.assertIn(e.store.get(t1.infohash).decision, ("done", "finished"))
+        self.assertEqual(tr.of_kind("stop"), [("stop", [2])])
+
+    def test_renumbering_next_to_a_torrent_someone_removed(self):
+        tr = FakeTransmission()
+        e = self.engine(tr=tr)
+        t1, m1 = nature()
+        t2, m2 = make_metainfo("debian-12.5.0-amd64-netinst.iso", [("debian-12.5.0-amd64-netinst.iso", 600_000_000)])
+        self.assertEqual((e.handle(t1, m1), e.handle(t2, m2)), ("download", "download"))
+        tr.remove([1])                  # removed by hand in Transmission ...
+        tr.renumber({2: 1})             # ... which then restarted and gave the other one its number
+        force_tick(e)
+        self.assertEqual(list(e.pusher.watched), [1])
+        self.assertEqual(e.pusher.watched[1].torrent.infohash, t2.infohash)
+        self.assertEqual((e.store.get(t1.infohash).decision, e.store.get(t2.infohash).decision), ("gone", "download"))
+        self.assertEqual(e.store.get(t2.infohash).tr_id, 1)
+        self.assertEqual(e.all_counts()["gone"], 1)
+
+
 class ConfigEditingTests(EngineBase):
     def test_update_settings_writes_the_file(self):
         e = self.engine(dry=True)

@@ -2,22 +2,26 @@
 magnetifier installer for Windows: a venv, your rules.toml, a check, and
 optionally the installed Transmission set up for magnetifier.
 
-    powershell -ExecutionPolicy Bypass -File install.ps1 [-Transmission] [-WithZmq] [-Python <python.exe>]
+    powershell -ExecutionPolicy Bypass -File install.ps1 [-Transmission] [-PeerPort <n>] [-WithZmq] [-Python <python.exe>]
 
 -Transmission  finds the installed Transmission (transmission-qt.exe from the
                official Windows build, which has no daemon) and writes
                transmission\config\settings.json (RPC on 127.0.0.1:9091, no
-               password, downloads into transmission\downloads) and
-               transmission\start-transmission.cmd, which starts it minimized
-               with that configuration. Points rules.toml's staging_dir at that
-               download folder when it is empty. Nothing is downloaded; if
-               Transmission is not installed, it says where to get it.
+               password, downloads into transmission\downloads, a fixed peer
+               port, IPv6 bound to ::) and transmission\start-transmission.cmd,
+               which starts it minimized with that configuration. Points
+               rules.toml's staging_dir at that download folder when it is
+               empty. Nothing is downloaded; if Transmission is not installed,
+               it says where to get it. This Transmission is separate from one
+               you may already use (its own configuration and port).
+-PeerPort      the peer port for that Transmission (default 51424, so that it
+               does not collide with a Transmission of your own on 51413).
 -WithZmq       installs pyzmq into the venv (only for a magnetico zmq:// feed).
 -Python        a specific python.exe (3.11 or newer); otherwise py -3, then python.
 
 Safe to run again: it only creates what is missing.
 #>
-param([switch]$Transmission, [switch]$WithZmq, [string]$Python = "")
+param([switch]$Transmission, [switch]$WithZmq, [string]$Python = "", [int]$PeerPort = 51424)
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
 
@@ -95,8 +99,15 @@ if ($Transmission) {
                 "download-dir" = $dlDir; "incomplete-dir-enabled" = $false; "rename-partial-files" = $true
                 "start-added-torrents" = $true; "trash-original-torrent-files" = $false; "watch-dir-enabled" = $false
                 "dht-enabled" = $true; "pex-enabled" = $true; "utp-enabled" = $true; "lpd-enabled" = $false
-                "peer-port-random-on-start" = $true; "port-forwarding-enabled" = $false
+                # A fixed port: with "peer-port-random-on-start" the 4.1 GUI ended up with its DHT/uTP socket
+                # on another port than the peer port, and found no peers through the DHT at all.
+                "peer-port" = $PeerPort; "peer-port-random-on-start" = $false; "port-forwarding-enabled" = $false
+                # Written out on purpose: left unset, Transmission 4.1 binds trackers and web seeds to the
+                # computer's global IPv6 address, and where that address is advertised but does not reach
+                # the internet, every tracker with an AAAA record and every web seed stalls.
+                "bind-address-ipv6" = "::"
                 "ratio-limit-enabled" = $false; "idle-seeding-limit-enabled" = $false; "encryption" = 1
+                "user-has-given-informed-consent" = $true    # skips the GUI's first-run notice
             }
             [IO.File]::WriteAllText($settings, ($s | ConvertTo-Json), [Text.UTF8Encoding]::new($false))
             Write-Host "wrote $settings"
@@ -119,6 +130,10 @@ Write-Host ""
 & $venvPy magnetifier.py check
 Write-Host ""
 Write-Host "next:"
-if ($Transmission) { Write-Host "  transmission\start-transmission.cmd          (Transmission with RPC for magnetifier)" }
+if ($Transmission) {
+    Write-Host "  transmission\start-transmission.cmd          (Transmission with RPC for magnetifier)"
+    Write-Host "  When Windows asks whether Transmission may accept connections, allowing it lets peers reach you;"
+    Write-Host "  downloading works either way. Close it with its window; magnetifier never closes it."
+}
 Write-Host "  .venv\Scripts\python.exe magnetifier.py run --dry-run    (crawl and log, send nothing)"
 Write-Host "  .venv\Scripts\python.exe magnetifier.py run              (for real; the page is on http://127.0.0.1:5190/)"

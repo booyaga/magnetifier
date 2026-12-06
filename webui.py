@@ -247,18 +247,19 @@ class Api:
         else:
             items = []
             error = None
-            by_id = {}
+            by_hash = {}
             if rows:
                 try:
-                    with e.lock:
-                        ts = e.pusher.tr.get([int(r["tr_id"]) for r in rows], DOWNLOAD_FIELDS)
-                    by_id = {int(t["id"]): t for t in ts}
+                    with e.lock:    # by infohash: Transmission's numbers change when it restarts
+                        ts = e.pusher.tr.get([r["infohash"] for r in rows], DOWNLOAD_FIELDS)
+                    by_hash = {str(t.get("hashString") or "").lower(): t for t in ts}
                 except TransmissionError as ex:
                     error = str(ex)
             for r in rows:
-                t = by_id.get(int(r["tr_id"]))
+                t = by_hash.get(str(r["infohash"]).lower())
                 item = {"hash": r["infohash"], "name": r["name"], "rule": r["rule"], "decision": r["decision"],
-                        "tr_id": r["tr_id"], "pushed_at": r["pushed_at"], "gone": t is None and error is None,
+                        "tr_id": int(t["id"]) if t else r["tr_id"], "pushed_at": r["pushed_at"],
+                        "gone": t is None and error is None,
                         "post_busy": bool(e.post and e.post.busy == r["infohash"])}
                 if t:
                     item.update({k: t.get(k) for k in DOWNLOAD_FIELDS if k not in ("id", "hashString")})
