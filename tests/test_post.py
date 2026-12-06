@@ -1,0 +1,333 @@
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import unittest
+import unittest.mock
+import zipfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import config  # noqa: E402
+import post  # noqa: E402
+from fakes import FakeTransmission  # noqa: E402
+from matching import compile_rule  # noqa: E402
+from post import (PostJob, PostWorker, archive_kind, companion_parts, extract_archive, local_path, route_dir,  # noqa: E402
+                  run_job, unique_path)
+
+
+class ArchiveNameTests(unittest.TestCase):
+    def test_kinds(self):
+        cases = [("x.zip", ("zip", True, "x")), ("x.z01", ("zip", False, "x")),
+                 ("set.part1.rar", ("rar", True, "set")), ("set.part02.rar", ("rar", False, "set")),
+                 ("set.r00", ("rar", False, "set")), ("set.rar", ("rar", True, "set")),
+                 ("a.7z", ("7z", True, "a")), ("a.7z.001", ("7z", True, "a")), ("a.7z.002", ("7z", False, "a")),
+                 ("a.tar.gz", ("tar", True, "a")), ("a.tgz", ("tar", True, "a")), ("dir/A.TAR.XZ", ("tar", True, "A")),
+                 ("movie.mkv", (None, False, "")), ("noext", (None, False, ""))]
+        for name, want in cases:
+            self.assertEqual(archive_kind(name), want, name)
+
+    def test_companions(self):
+        with tempfile.TemporaryDirectory() as d:
+            for n in ("set.part1.rar", "set.part2.rar", "set.r00", "other.rar", "set.sfv"):
+                (Path(d) / n).write_bytes(b"x")
+            got = sorted(p.name for p in companion_parts(Path(d) / "set.part1.rar"))
+            self.assertEqual(got, ["set.part2.rar", "set.r00"])
+            self.assertEqual(companion_parts(Path(d) / "set.sfv"), [])
+
+
+class PathTests(unittest.TestCase):
+    def test_unique_path(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "f.txt"
+            self.assertEqual(unique_path(f, "rename"), f)
+            f.write_text("1")
+            self.assertEqual(unique_path(f, "rename"), Path(d) / "f (2).txt")
+            (Path(d) / "f (2).txt").write_text("2")
+            self.assertEqual(unique_path(f, "rename"), Path(d) / "f (3).txt")
+            self.assertIsNone(unique_path(f, "skip"))
+            self.assertEqual(unique_path(f, "overwrite"), f)
+            self.assertFalse(f.exists(), "overwrite removes the old file")
+            folder = Path(d) / "folder"
+            folder.mkdir()
+            self.assertEqual(unique_path(folder, "rename"), Path(d) / "folder (2)")
+
+    def test_route_dir(self):
+        routes = [{"types": ["iso"], "dir": "/iso"}, {"types": ["jpg", "png"], "dir": "/pics"}]
+        self.assertEqual(route_dir("a/b.ISO", routes, "/d"), "/iso")
+        self.assertEqual(route_dir("x.png", routes, "/d"), "/pics")
+        self.assertEqual(route_dir("x.txt", routes, "/d"), "/d")
+        self.assertEqual(route_dir("x.txt", [], "/d"), "/d")
+
+    def test_local_path(self):
+        self.assertEqual(local_path("/downloads/sub", "/downloads", "Z:\\dl"), Path("Z:\\dl") / "sub")
+        self.assertEqual(local_path("/downloads", "/downloads/", "/mnt/dl"), Path("/mnt/dl"))
+        self.assertEqual(local_path("/other", "/downloads", "/mnt/dl"), Path("/other"))
+        self.assertEqual(local_path("/downloadsX", "/downloads", "/mnt/dl"), Path("/downloadsX"))
+        self.assertEqual(local_path("/downloads/x", "", ""), Path("/downloads/x"))
+
+
+class ExtractTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+
+    def test_zip_and_tar(self):
+        z = self.dir / "a.zip"
+        with zipfile.ZipFile(z, "w") as zf:
+            zf.writestr("inner/hello.txt", "hi")
+        ok, method, err = extract_archive(z, self.dir / "out", 60)
+        self.assertEqual((ok, method, err), (True, "zipfile", ""))
+        self.assertEqual((self.dir / "out" / "inner" / "hello.txt").read_text(), "hi")
+        t = self.dir / "b.tar.gz"
+        src = self.dir / "src.txt"
+        src.write_text("tar me")
+        with tarfile.open(t, "w:gz") as tf:
+            tf.add(src, arcname="src.txt")
+        ok, method, err = extract_archive(t, self.dir / "out2", 60)
+        self.assertEqual((ok, method, err), (True, "tarfile", ""))
+        self.assertEqual((self.dir / "out2" / "src.txt").read_text(), "tar me")
+
+    def test_not_archives(self):
+        self.assertEqual(extract_archive(self.dir / "x.mkv", self.dir, 1), (False, "", "not an archive"))
+        self.assertEqual(extract_archive(self.dir / "x.part2.rar", self.dir, 1), (False, "", "not the first part"))
+
+    def test_corrupt_archive_is_tried_once_per_method(self):
+        bad = self.dir / "bad.zip"
+        bad.write_bytes(b"this is not a zip file")
+        calls = []
+        real_run = post.subprocess.run
+
+        def counting_run(cmd, **kw):
+            calls.append(cmd)
+            return real_run(cmd, **kw)
+
+        with unittest.mock.patch.object(post, "find_tool", lambda *n: None), \
+                unittest.mock.patch.object(post.subprocess, "run", counting_run):
+            ok, method, err = extract_archive(bad, self.dir / "out", 60)
+        self.assertFalse(ok)
+        self.assertEqual(len(calls), 1, "zipfile once, no 7z available, no retry")
+        self.assertTrue(err.startswith("zipfile: exit "), err)
+        self.assertTrue(bad.exists(), "the archive is left as it is")
+
+    def test_no_tool(self):
+        with unittest.mock.patch.object(post, "find_tool", lambda *n: None):
+            ok, _, err = extract_archive(self.dir / "x.rar", self.dir, 1)
+        self.assertFalse(ok)
+        self.assertIn("no tool for rar", err)
+
+    def test_timeout_is_reported(self):
+        z = self.dir / "a.zip"
+        with zipfile.ZipFile(z, "w") as zf:
+            zf.writestr("x", "y")
+
+        def slow_run(cmd, **kw):
+            raise subprocess.TimeoutExpired(cmd, kw.get("timeout", 0))
+
+        with unittest.mock.patch.object(post, "find_tool", lambda *n: None), \
+                unittest.mock.patch.object(post.subprocess, "run", slow_run):
+            ok, _, err = extract_archive(z, self.dir / "out", 7)
+        self.assertEqual((ok, err), (False, "zipfile: timed out after 7s"))
+
+
+class RunJobTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+        self.staging = self.dir / "staging"
+        self.dest = self.dir / "dest"
+        self.staging.mkdir()
+        self.tr = FakeTransmission(download_dir=str(self.staging))
+        self.downloads = {**config.DOWNLOADS, "destination": str(self.dest),
+                          "routes": [{"types": ["zip"], "dir": str(self.dest / "archives")}]}
+        self.transmission = {"staging_dir": "", "staging_dir_local": ""}
+
+    def doom(self, extra_part=True) -> PostJob:
+        """A finished DOOM torrent on disk, as Transmission would leave it."""
+        name = "DOOM Shareware v1.9"
+        top = self.staging / name
+        top.mkdir()
+        with zipfile.ZipFile(top / "doom19s.zip", "w") as zf:
+            zf.writestr("doom19s.txt", "contents")
+        for f in ("README.TXT", "DOOM1.WAD", "DOOM.EXE"):
+            (top / f).write_text(f)
+        files = [(f"{name}/doom19s.zip", 100), (f"{name}/README.TXT", 10), (f"{name}/DOOM1.WAD", 50),
+                 (f"{name}/DOOM.EXE", 20), (f"{name}/extra.nfo", 5)]
+        if extra_part:
+            (top / "extra.nfo.part").write_bytes(b"leftover")
+        return PostJob("a" * 40, name, 1, None, files, [0, 1, 2, 3], str(self.staging))
+
+    def test_by_type_moves_extracts_and_cleans(self):
+        job = self.doom()
+        res = run_job(job, self.downloads, self.transmission, self.tr)
+        self.assertEqual(res["errors"], [])
+        self.assertTrue(res["ok"] and res["removed"] and res["cleaned"])
+        self.assertEqual(res["mode"], "by_type")
+        self.assertEqual(len(res["moved"]), 4)
+        self.assertEqual(len(res["extracted"]), 1)
+        self.assertEqual(res["extracted"][0]["method"], "zipfile")
+        for f in ("README.TXT", "DOOM1.WAD", "DOOM.EXE"):
+            self.assertTrue((self.dest / f).is_file(), f)
+        self.assertTrue((self.dest / "archives" / "doom19s" / "doom19s.txt").is_file())
+        self.assertFalse((self.dest / "archives" / "doom19s.zip").exists(), "archive deleted after extraction")
+        self.assertEqual(res["deleted"], [str(self.dest / "archives" / "doom19s.zip")])
+        self.assertFalse((self.staging / job.name).exists(), "the torrent folder and its .part leftover are gone")
+        self.assertEqual(self.tr.calls, [("remove", [1], True)])
+
+    def test_rule_overrides_destination_routes_and_extract(self):
+        job = self.doom()
+        job.rule = compile_rule({"name": "d", "ext_allow": ["zip"], "destination": str(self.dir / "mine"),
+                                 "routes": [{"types": ["wad"], "dir": str(self.dir / "wads")}], "extract": False,
+                                 "keep_structure": True})
+        res = run_job(job, self.downloads, self.transmission, self.tr)
+        self.assertTrue(res["ok"], res)
+        self.assertTrue((self.dir / "wads" / job.name / "DOOM1.WAD").is_file(), "rule route, structure kept")
+        self.assertTrue((self.dir / "mine" / job.name / "README.TXT").is_file(), "rule destination")
+        self.assertTrue((self.dest / "archives" / job.name / "doom19s.zip").is_file(), "global routes still apply")
+        self.assertEqual(res["extracted"], [], "extract off for this rule")
+
+    def test_all_moves_the_folder_whole(self):
+        job = self.doom()
+        job.rule = compile_rule({"name": "d", "ext_allow": ["zip"], "move": "all"})
+        res = run_job(job, self.downloads, self.transmission, self.tr)
+        self.assertEqual(res["errors"], [])
+        self.assertTrue(res["ok"] and res["removed"] and res["cleaned"])
+        moved = self.dest / job.name
+        self.assertEqual(res["moved"], [str(moved)])
+        self.assertTrue((moved / "DOOM.EXE").is_file())
+        self.assertTrue((moved / "extra.nfo.part").is_file(), "whole folder, leftovers included")
+        self.assertTrue((moved / "doom19s" / "doom19s.txt").is_file(), "extracted inside the moved folder")
+        self.assertFalse((moved / "doom19s.zip").exists())
+        self.assertEqual(self.tr.calls, [("remove", [1], False)], "data already moved: remove without deleting")
+        self.assertFalse((self.staging / job.name).exists())
+
+    def test_all_with_a_single_file_torrent(self):
+        (self.staging / "disc.iso").write_bytes(b"iso")
+        job = PostJob("b" * 40, "disc.iso", 2, None, [("disc.iso", 3)], [0], str(self.staging))
+        res = run_job(job, {**self.downloads, "move": "all"}, self.transmission, self.tr)
+        self.assertTrue(res["ok"], res)
+        self.assertTrue((self.dest / "disc.iso").is_file())
+        self.assertFalse((self.staging / "disc.iso").exists())
+
+    def test_missing_file_leaves_everything_in_place(self):
+        job = self.doom()
+        (self.staging / job.name / "DOOM1.WAD").unlink()
+        (self.staging / job.name / "DOOM1.WAD.part").write_bytes(b"half")
+        res = run_job(job, self.downloads, self.transmission, self.tr)
+        self.assertFalse(res["ok"])
+        self.assertIn("missing: DOOM Shareware v1.9/DOOM1.WAD (still .part)", res["errors"])
+        self.assertIn("could not be moved", res["note"])
+        self.assertFalse(res["removed"] or res["cleaned"])
+        self.assertEqual(self.tr.calls, [])
+        self.assertTrue((self.staging / job.name).is_dir())
+        self.assertTrue((self.dest / "README.TXT").is_file(), "what could be moved was moved")
+
+    def test_collision_policies(self):
+        self.dest.mkdir()
+        (self.dest / "README.TXT").write_text("old")
+        job = self.doom()
+        res = run_job(job, {**self.downloads, "on_collision": "skip"}, self.transmission, self.tr)
+        self.assertFalse(res["ok"])
+        self.assertTrue(any("exists; skipped" in e for e in res["errors"]))
+        self.assertEqual((self.dest / "README.TXT").read_text(), "old")
+        # put back what the skipped run moved, then run again with rename
+        (self.staging / job.name / "README.TXT").write_text("README.TXT")
+        for f in ("DOOM1.WAD", "DOOM.EXE"):
+            (self.staging / job.name / f).write_text(f)
+        with zipfile.ZipFile(self.staging / job.name / "doom19s.zip", "w") as zf:
+            zf.writestr("doom19s.txt", "contents")
+        res = run_job(job, {**self.downloads, "on_collision": "rename"}, self.transmission, self.tr)
+        self.assertTrue(res["ok"], res)
+        self.assertTrue((self.dest / "README (2).TXT").is_file())
+
+    def test_none_and_no_destination(self):
+        job = self.doom()
+        res = run_job(job, {**self.downloads, "move": "none"}, self.transmission, self.tr)
+        self.assertEqual((res["ok"], res["note"], res["moved"]), (True, "left in Transmission", []))
+        res = run_job(job, {**self.downloads, "destination": ""}, self.transmission, self.tr)
+        self.assertEqual((res["ok"], res["note"]), (True, "left in Transmission (no destination)"))
+        self.assertTrue((self.staging / job.name / "DOOM.EXE").is_file())
+        self.assertEqual(self.tr.calls, [])
+
+    def test_guards(self):
+        job = self.doom()
+        res = run_job(job, {**self.downloads, "destination": str(self.staging)}, self.transmission, self.tr)
+        self.assertIn("destination is the staging folder", res["errors"])
+        bad = PostJob("c" * 40, "x", 3, None, [("../x", 1)], [0], str(self.staging))
+        res = run_job(bad, self.downloads, self.transmission, self.tr)
+        self.assertTrue(res["errors"][0].startswith("refusing to touch"), res)
+        gone = PostJob("c" * 40, "x", 3, None, [("x/y", 1)], [0], str(self.dir / "nowhere"))
+        res = run_job(gone, self.downloads, self.transmission, self.tr)
+        self.assertTrue(res["errors"][0].startswith("staging folder not found"), res)
+        empty = PostJob("c" * 40, "x", 3, None, [], [], str(self.staging))
+        self.assertEqual(run_job(empty, self.downloads, self.transmission, self.tr)["errors"], ["no file list"])
+        nothing = PostJob("c" * 40, "x", 3, None, [("notthere/y", 1)], [0], str(self.staging))
+        self.assertTrue(run_job(nothing, self.downloads, self.transmission, self.tr)["errors"][0].startswith("nothing at"))
+        self.assertEqual(self.tr.calls, [])
+
+    def test_corrupt_archive_does_not_fail_the_job(self):
+        job = self.doom()
+        (self.staging / job.name / "doom19s.zip").write_bytes(b"garbage")
+        with unittest.mock.patch.object(post, "find_tool", lambda *n: None):
+            res = run_job(job, self.downloads, self.transmission, self.tr)
+        self.assertTrue(res["ok"] and res["cleaned"])
+        self.assertEqual(len(res["errors"]), 1)
+        self.assertIn("extract doom19s.zip", res["errors"][0])
+        self.assertIn("(left as it is)", res["errors"][0])
+        self.assertTrue((self.dest / "archives" / "doom19s.zip").is_file(), "the bad archive is kept, not deleted")
+        self.assertEqual(res["extracted"], [])
+
+    def test_mapped_staging_folder(self):
+        job = self.doom()
+        job.download_dir = "/remote/downloads"
+        transmission = {"staging_dir": "/remote/downloads", "staging_dir_local": str(self.staging)}
+        res = run_job(job, self.downloads, transmission, self.tr)
+        self.assertTrue(res["ok"], res)
+        self.assertTrue((self.dest / "DOOM1.WAD").is_file())
+
+    def test_transmission_error_is_noted(self):
+        job = self.doom()
+        self.tr.fail = True
+        res = run_job(job, self.downloads, self.transmission, self.tr)
+        self.assertTrue(res["ok"], "files were moved; the remove failed")
+        self.assertFalse(res["removed"])
+        self.assertTrue(any(e.startswith("transmission remove:") for e in res["errors"]))
+
+    def test_worker_thread(self):
+        done = threading.Event()
+        results = []
+
+        def on_done(job, res):
+            results.append((job, res))
+            done.set()
+
+        w = PostWorker(self.tr, None, on_done)
+        w.start()
+        job = PostJob("c" * 40, "x", 3, None, [("x/y", 1)], [0], str(self.dir / "nowhere"))
+        w.submit(job, self.downloads, self.transmission)
+        self.assertTrue(done.wait(5))
+        self.assertIs(results[0][0], job)
+        self.assertFalse(results[0][1]["ok"])
+        self.assertEqual(w.done, 1)
+        self.assertEqual(w.pending(), 0)
+
+
+class EffectiveSettingsTests(unittest.TestCase):
+    def test_globals_and_rule_overrides(self):
+        d = {**config.DOWNLOADS, "destination": "/d", "routes": [{"types": ["iso"], "dir": "/iso"}]}
+        job = PostJob("a" * 40, "n", 1, None, [], [], "/x")
+        eff = post._effective(job, d)
+        self.assertEqual((eff["mode"], eff["destination"], eff["keep_structure"], eff["extract"]), ("by_type", "/d", False, True))
+        job.rule = compile_rule({"name": "r", "ext_allow": ["iso"], "move": "all", "destination": "/r",
+                                 "keep_structure": True, "extract": False, "routes": [{"types": ["nfo"], "dir": "/nfo"}]})
+        eff = post._effective(job, d)
+        self.assertEqual((eff["mode"], eff["destination"], eff["keep_structure"], eff["extract"]), ("all", "/r", True, False))
+        self.assertEqual(eff["routes"], [{"types": ["nfo"], "dir": "/nfo"}, {"types": ["iso"], "dir": "/iso"}])
+
+
+if __name__ == "__main__":
+    unittest.main()

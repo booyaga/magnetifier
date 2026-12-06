@@ -1,0 +1,92 @@
+# magnetifier — design notes
+
+What was decided and why, kept short. What exists and how it is used is in
+`README.md`.
+
+magnetifier = magnifier (the detective) + magnet (the torrent): a standing
+search over the BitTorrent DHT that downloads what your rules match, with
+Transmission doing the downloading, and hands the result to whatever you
+run downstream.
+
+## Decisions
+
+- **The crawler is our own code.** It started as the idea of gluing
+  magnetico to Transmission; it became its own DHT crawler (standard
+  library only) so that the file list is exact, the info dict can be handed
+  to Transmission with the unwanted files already deselected, and there is
+  no outside service to depend on. magnetico stays usable as an optional
+  outside feed.
+- **Transmission stays the downloader**, behind its RPC. magnetifier adds,
+  selects files, watches, removes. It does not speak BitTorrent for the
+  data itself.
+- **Everything seen is kept** (name, file list, decision, a tried flag), so
+  a new rule can start from history, and a torrent tried under one rule is
+  never taken again by another unless the flags are reset on purpose. The
+  info dict itself is kept only for torrents a rule took; a late push
+  fetches it again from the DHT, or falls back to a magnet.
+- **A global blacklist runs before any rule**, and the shipped one is far
+  too broad on purpose, so that a test run on random DHT traffic stays
+  safe for work. Trim it once your rules are real.
+- **Judgment is downstream.** magnetifier finds and downloads by rules; it
+  does not know whether what it found is the right thing. Validation and
+  rejection belong to scripts outside it (planned: hooks, below).
+- **Post-processing never retries.** Extraction is one attempt per method
+  with a timeout; a corrupt archive is left as it is and reported, never
+  looped on.
+- **It is a personal tool first.** No login on the page, the Transmission
+  password in the settings file, no outside services. It is meant for a
+  box on your own network.
+
+## Facts the design rests on
+
+- DHT: BEP 5 (find_node, get_peers, announce_peer), BEP 51
+  (`sample_infohashes`, served by enough of the network for a steady
+  stream), BEP 10 + BEP 9 (`ut_metadata`) for the info dict. Sampling works
+  from behind a home router; a forwarded UDP port only adds announces.
+- Transmission RPC: `torrent-add` takes `metainfo` (base64), `filename` (a
+  magnet), `download-dir`, `labels` (Transmission 4), `paused`;
+  `files-unwanted` on `torrent-set` needs the metadata to exist, so a
+  magnet is filtered after `metadataPercentComplete` reaches 1 and a
+  metainfo add is paused, filtered, then started. An existing hash answers
+  `torrent-duplicate`. `torrent-remove` with `delete-local-data` removes
+  the data too.
+- magnetico (optional feed): one JSON line per torrent on a ZeroMQ PUB
+  socket, `{"infoHash","name","files":[{"size","path"}]}`, no info dict.
+
+## Planned
+
+1. **Hooks.** Three points where a script of yours is run with JSON on
+   stdin and answers with its exit code, one attempt, with a timeout:
+   *before download* (the torrent's name, file list and rule: allow or
+   skip), *after download, before the move* (the finished files: keep or
+   reject; reject removes files and torrent and marks it rejected by the
+   hook, with the script's note on the page), *after the move* (the final
+   paths, for whatever comes next). Per rule or global. An example script
+   that asks an LLM whether the find is the thing being searched for; the
+   app itself never talks to anything.
+2. **Probe first.** A rule takes only the small files (covers, nfo,
+   samples), the after-download hook judges them, and only then the big
+   files are selected in the same torrent, which is still in Transmission.
+3. **Archives as containers.** Per rule: archives are the goal (keep them
+   closed) or containers (unpack, keep only the listed types, route the
+   kept files by type, discard the rest); all parts of a wanted archive
+   selected together; incomplete sets rejected before download; nested
+   archives to a set depth.
+4. An install script and a one-folder pack for a Linux box.
+
+## Later, when wanted
+
+A login for the page, notifications, search over the store, a re-upload
+fingerprint, peer-count rules, a qBittorrent adapter, BitTorrent v2.
+
+## What will bite (function, not security)
+
+- Discovery is random sampling: a keyword turns up when the DHT reveals it,
+  which can be minutes or days. Metadata fetching is the bottleneck (about
+  twenty torrents a minute at the defaults on a home line); raise
+  `fetch_concurrency` on a good line.
+- Names come in every script; NFKC + casefold handles case, not
+  transliteration. The shipped blacklist will block harmless torrents
+  (anything with "model", "family", "young" or "trap" in the name).
+- A magnet from an outside feed can still download a second of unwanted
+  pieces before `files-unwanted` applies; metainfo adds have no window.

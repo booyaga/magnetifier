@@ -1,0 +1,611 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>magnetifier</title>
+<style>
+  :root { --ink:#1d2730; --muted:#6b7a88; --line:#dde3e8; --bg:#f6f8fa; --card:#fff; --accent:#0b6e8a;
+          --ok:#1d8a4b; --warn:#b7791f; --bad:#b83232; --soft:#eef3f6; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:14px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; color:var(--ink); background:var(--bg); }
+  header { background:var(--card); border-bottom:1px solid var(--line); padding:10px 20px; position:sticky; top:0; z-index:5; }
+  header h1 { margin:0 14px 0 0; font-size:20px; display:inline-block; letter-spacing:.3px; }
+  header h1 small { color:var(--muted); font-weight:normal; font-size:12px; margin-left:8px; }
+  #pills { display:inline-flex; flex-wrap:wrap; gap:6px; vertical-align:middle; }
+  .pill { background:var(--soft); border-radius:12px; padding:2px 10px; font-size:12px; white-space:nowrap; }
+  .pill.ok { background:#dff3e6; color:var(--ok); } .pill.bad { background:#fbe3e3; color:var(--bad); }
+  .pill.warn { background:#fdf0d8; color:var(--warn); }
+  nav { margin-top:8px; display:flex; gap:4px; }
+  nav button { border:1px solid var(--line); background:var(--card); padding:5px 14px; border-radius:6px; cursor:pointer; font-size:13px; }
+  nav button.active { background:var(--accent); color:#fff; border-color:var(--accent); }
+  main { padding:16px 20px 60px; max-width:1300px; }
+  section.hidden, .hidden { display:none !important; }
+  h2 { font-size:15px; margin:18px 0 8px; } h2 span { color:var(--muted); font-weight:normal; font-size:13px; }
+  table { width:100%; border-collapse:collapse; background:var(--card); border:1px solid var(--line); border-radius:6px; overflow:hidden; }
+  th, td { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { background:var(--soft); font-weight:600; font-size:12px; color:var(--muted); }
+  tr:last-child td { border-bottom:0; }
+  td.num, th.num { text-align:right; white-space:nowrap; }
+  td.name { max-width:520px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  td.name a { color:var(--ink); text-decoration:none; } td.name a:hover { text-decoration:underline; }
+  .tag { display:inline-block; border-radius:4px; padding:1px 7px; font-size:11px; background:var(--soft); color:var(--muted); }
+  .tag.download, .tag.finished { background:#dff3e6; color:var(--ok); }
+  .tag.pending, .tag.queued, .tag.waiting, .tag.done { background:#fdf0d8; color:var(--warn); }
+  .tag.dup, .tag.rejected, .tag.nometa, .tag.error, .tag.gone, .tag.stalled, .tag.post-failed, .tag.blocked { background:#fbe3e3; color:var(--bad); }
+  .tag.dry { background:#e3eefb; color:#2b5aa6; } .tag.log { background:#e9e4f7; color:#5b3f9e; }
+  .bar { height:8px; background:var(--soft); border-radius:4px; overflow:hidden; min-width:120px; }
+  .bar i { display:block; height:100%; background:var(--accent); }
+  button, input, select, textarea { font:inherit; }
+  button.small { padding:2px 9px; font-size:12px; border:1px solid var(--line); background:var(--card); border-radius:4px; cursor:pointer; }
+  button.small:hover { background:var(--soft); } button.primary { background:var(--accent); color:#fff; border-color:var(--accent); }
+  button.danger { color:var(--bad); }
+  .muted { color:var(--muted); } .error { background:#fbe3e3; color:var(--bad); padding:8px 12px; border-radius:6px; margin:8px 0; }
+  .notice { background:#e3eefb; color:#2b5aa6; padding:8px 12px; border-radius:6px; margin:8px 0; }
+  .row { display:flex; gap:8px; align-items:center; margin:8px 0; flex-wrap:wrap; }
+  input[type=text], input[type=number], select, textarea { padding:5px 8px; border:1px solid var(--line); border-radius:4px; background:var(--card); }
+  textarea { width:100%; min-height:70px; font-family:ui-monospace,Consolas,monospace; font-size:12px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:6px; padding:14px 16px; margin-top:12px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(260px,1fr)); gap:10px 18px; }
+  .grid label, .field label { display:block; font-size:12px; color:var(--muted); margin-bottom:2px; }
+  .grid label b, .field label b { color:var(--ink); font-weight:600; }
+  .grid input[type=text], .grid input[type=number], .grid select { width:100%; }
+  .check { display:flex; gap:16px; flex-wrap:wrap; margin:8px 0; }
+  .check label { display:inline-flex; gap:6px; align-items:center; color:var(--ink); font-size:13px; }
+  details.more { margin-top:10px; } details.more summary { cursor:pointer; color:var(--accent); font-size:13px; }
+  details.section { background:var(--card); border:1px solid var(--line); border-radius:6px; margin-top:10px; }
+  details.section summary { cursor:pointer; padding:10px 16px; font-weight:600; }
+  details.section summary span { color:var(--muted); font-weight:normal; font-size:12px; margin-left:8px; }
+  details.section .body { padding:0 16px 14px; }
+  .help { font-size:12px; color:var(--muted); }
+  #modal { position:fixed; inset:0; background:rgba(20,30,40,.45); display:flex; align-items:center; justify-content:center; z-index:9; }
+  #modal .box { background:var(--card); border-radius:8px; padding:16px 20px; width:min(900px,92vw); max-height:85vh; overflow:auto; }
+  code { background:var(--soft); padding:1px 5px; border-radius:3px; font-size:12px; word-break:break-all; }
+  .feedctl input[type=text] { width:280px; }
+  ul.plain { margin:4px 0; padding-left:18px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>magnetifier <small id="version"></small></h1>
+  <div id="pills"></div>
+  <nav>
+    <button data-tab="overview" class="active">Overview</button>
+    <button data-tab="rules">Rules</button>
+    <button data-tab="feed">Live feed</button>
+    <button data-tab="matches">Matches</button>
+    <button data-tab="settings">Settings</button>
+  </nav>
+</header>
+<main>
+  <div id="rules-error" class="error hidden"></div>
+  <div id="dry-notice" class="notice hidden">Dry run: matches are logged, nothing is sent to Transmission.</div>
+  <div id="last-error" class="error hidden"></div>
+
+  <section id="tab-overview">
+    <h2>Downloads <span id="dl-note"></span></h2>
+    <table id="downloads"><thead><tr><th>Name</th><th>Rule</th><th>Progress</th><th class="num">Size</th><th class="num">Speed</th><th>Status</th></tr></thead><tbody></tbody></table>
+
+    <div id="waiting-block" class="hidden">
+      <h2>Waiting for a free download slot <span id="waiting-count"></span></h2>
+      <table id="waiting"><thead><tr><th>Since</th><th>Name</th><th>Rule</th><th class="num">Size</th><th class="num">Files</th><th></th></tr></thead><tbody></tbody></table>
+    </div>
+
+    <h2>Waiting for your OK <span id="queue-count"></span></h2>
+    <table id="queue"><thead><tr><th>Seen</th><th>Name</th><th>Rule</th><th class="num">Size</th><th class="num">Files</th><th></th></tr></thead><tbody></tbody></table>
+
+    <h2>Finished <span id="fin-note">the last 30: moved, extracted, cleaned up</span></h2>
+    <table id="finished"><thead><tr><th>When</th><th>Name</th><th>Rule</th><th>Result</th><th>Details</th></tr></thead><tbody></tbody></table>
+
+    <h2>Try a magnet <span>paste a magnet link, an infohash or a JSON line to see what the rules would do</span></h2>
+    <div class="row"><input type="text" id="try-text" style="flex:1" placeholder="magnet:?xt=urn:btih:…"><button class="small primary" id="try-btn">Check</button></div>
+    <div id="try-result"></div>
+  </section>
+
+  <section id="tab-rules" class="hidden">
+    <div class="row">
+      <button class="small primary" id="rule-add">Add rule</button>
+      <button class="small" id="rules-apply">Apply rules to seen torrents…</button>
+      <span class="muted">Rules are tried from the top; the first one that matches decides. Changes are saved to rules.toml at once.</span>
+    </div>
+    <table id="rules"><thead><tr><th>#</th><th>On</th><th>Name</th><th>Does</th><th>Keywords</th><th>Files</th><th class="num">Matched</th><th></th></tr></thead><tbody></tbody></table>
+    <div id="editor" class="card hidden">
+      <h2 id="editor-title" style="margin-top:0">Rule</h2>
+      <div class="grid">
+        <div><label><b>Name</b></label><input type="text" id="f-name"></div>
+        <div><label><b>When it matches</b></label><select id="f-action"><option value="download">download</option><option value="log">only log it</option></select></div>
+        <div><label><b>Any of these words</b> <span class="muted">comma-separated; "blade runner" is a phrase</span></label><input type="text" id="f-require_any"></div>
+        <div><label><b>All of these words</b></label><input type="text" id="f-require_all"></div>
+        <div><label><b>None of these words</b> <span class="muted">this rule's blacklist, always wins</span></label><input type="text" id="f-exclude"></div>
+        <div><label>Look in</label><select id="f-scope"><option value="both">name and file list</option><option value="name">name only</option><option value="files">file list only</option></select></div>
+        <div><label><b>File types to take</b> <span class="muted">jpg, iso, r[0-9][0-9] … empty = all</span></label><input type="text" id="f-ext_allow"></div>
+        <div><label>File types to skip</label><input type="text" id="f-ext_deny"></div>
+        <div><label>Destination folder <span class="muted">(empty = the global one)</span></label><input type="text" id="f-destination"></div>
+      </div>
+      <div class="check">
+        <label><input type="checkbox" id="f-enabled" checked> Enabled</label>
+        <label><input type="checkbox" id="f-ask"> Ask me first (matches wait in the queue)</label>
+      </div>
+      <details class="more" id="editor-more"><summary>More options</summary>
+        <h2>Matching</h2>
+        <div class="grid">
+          <div><label>Regex must match <span class="muted">(optional)</span></label><input type="text" id="f-regex"></div>
+          <div><label>Regex must not match</label><input type="text" id="f-regex_exclude"></div>
+          <div><label>Wanted files must be at least this % of the torrent</label><input type="number" id="f-min_allowed_share" min="0" max="100" step="1"></div>
+          <div><label>Smallest torrent <span class="muted">(wanted bytes, e.g. 500 MB)</span></label><input type="text" id="f-size_min"></div>
+          <div><label>Largest torrent <span class="muted">(e.g. 8 GB)</span></label><input type="text" id="f-size_max"></div>
+          <div><label>Most files in the torrent</label><input type="number" id="f-max_files" min="0"></div>
+          <div><label>Smallest file to take <span class="muted">(e.g. 500 KB)</span></label><input type="text" id="f-file_size_min"></div>
+          <div><label>Largest file to take</label><input type="text" id="f-file_size_max"></div>
+          <div><label>Label in Transmission</label><input type="text" id="f-label"></div>
+        </div>
+        <div class="check">
+          <label><input type="checkbox" id="f-substring"> Match inside words (substring)</label>
+          <label><input type="checkbox" id="f-files_need_keywords"> Only take files whose own name has the keywords</label>
+          <label><input type="checkbox" id="f-files_use_blacklist"> A file with a blacklist word is left out (instead of rejecting the torrent)</label>
+        </div>
+        <h2>Where the files go when done <span>empty = the global setting</span></h2>
+        <div class="grid">
+          <div><label>How</label><select id="f-move"><option value="">global default</option><option value="by_type">each file by its type</option><option value="all">the whole torrent folder as it is</option><option value="none">leave it in Transmission</option></select></div>
+          <div><label>Keep the torrent's folders</label><select id="f-keep_structure"><option value="">global default</option><option value="true">yes</option><option value="false">no, flat</option></select></div>
+          <div><label>Extract archives</label><select id="f-extract"><option value="">global default</option><option value="true">yes</option><option value="false">no</option></select></div>
+        </div>
+        <div class="field" style="margin-top:8px"><label>By type <span class="muted">one per line: <code>iso, img = /data/iso</code>; tried before the global routes</span></label><textarea id="f-routes" rows="2"></textarea></div>
+      </details>
+      <div class="row" style="margin-top:12px">
+        <button class="small primary" id="rule-save">Save</button>
+        <button class="small" id="rule-test">Test against what has been seen</button>
+        <button class="small" id="rule-cancel">Cancel</button>
+        <button class="small danger" id="rule-delete">Delete</button>
+        <span id="editor-msg" class="muted"></span>
+      </div>
+      <div id="test-result"></div>
+    </div>
+  </section>
+
+  <section id="tab-feed" class="hidden">
+    <div class="row feedctl">
+      <label><input type="checkbox" id="feed-pause"> Pause</label>
+      <input type="text" id="feed-filter" placeholder="filter by text…">
+      <label><input type="checkbox" id="feed-hide-blocked" checked> Hide blocked</label>
+      <span class="muted" id="feed-note"></span>
+    </div>
+    <table id="feed"><thead><tr><th>Seen</th><th>Name</th><th class="num">Size</th><th class="num">Files</th><th>Rule</th><th></th></tr></thead><tbody></tbody></table>
+  </section>
+
+  <section id="tab-matches" class="hidden">
+    <div class="row">
+      <label>Show <select id="matches-filter"><option value="">everything but "none"</option></select></label>
+      <span class="muted" id="matches-note"></span>
+    </div>
+    <table id="matches"><thead><tr><th>Seen</th><th>Name</th><th>Rule</th><th>Decision</th><th class="num">Size</th><th class="num">Files</th><th></th></tr></thead><tbody></tbody></table>
+  </section>
+
+  <section id="tab-settings" class="hidden">
+    <p class="muted">Everything here is saved to rules.toml and applies at once. The usual things to set: the destination folder and the routes under Downloads, and the Transmission address.</p>
+    <div id="settings"></div>
+    <details class="section" id="maintenance"><summary>Maintenance <span>tried flags, old history</span></summary>
+      <div class="body">
+        <p>Every torrent seen is kept, so a new rule can take old ones. A torrent that was already tried under some rule (downloaded, queued, rejected, dismissed…) is not taken again by a new rule, which can cause misses.</p>
+        <div class="row"><button class="small danger" id="reset-tried">Reset the tried flags…</button><button class="small" id="apply-history">Apply rules to seen torrents…</button><span id="maint-msg" class="muted"></span></div>
+        <div class="row"><label>Drop untried torrents older than <input type="number" id="prune-days" min="1" value="30" style="width:70px"> days</label><button class="small" id="prune-btn">Prune now</button></div>
+        <p class="help" id="store-info"></p>
+      </div>
+    </details>
+  </section>
+</main>
+
+<div id="modal" class="hidden"><div class="box">
+  <div class="row" style="justify-content:space-between"><h2 id="modal-title" style="margin:0"></h2><button class="small" id="modal-close">Close</button></div>
+  <div id="modal-body"></div>
+</div></div>
+
+<script>
+const $ = (s, el=document) => el.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const fmtSize = n => { if (n == null) return ''; let x = +n; for (const u of ['B','KB','MB','GB','TB']) { if (x < 1024 || u === 'TB') return (u === 'B' ? x : x.toFixed(1)) + ' ' + u; x /= 1024; } };
+const fmtTime = ts => ts ? new Date(ts * 1000).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit', second:'2-digit'}) : '';
+const fmtWhen = ts => ts ? new Date(ts * 1000).toLocaleString([], {month:'short', day:'numeric', hour:'2-digit', minute:'2-digit'}) : '';
+const fmtEta = s => (s == null || s < 0) ? '' : s < 60 ? s + 's' : s < 3600 ? Math.round(s/60) + 'm' : Math.round(s/3600) + 'h';
+const tag = d => `<span class="tag ${esc(d)}">${esc(d)}</span>`;
+const TR_STATUS = {0:'stopped',1:'check wait',2:'checking',3:'queued',4:'downloading',5:'seed wait',6:'seeding'};
+const IN_TR = ['download','pending','dup','done'];
+const NO_DL = [...IN_TR, 'queued', 'waiting', 'blocked'];
+const nameCell = i => i.decision === 'blocked' || i.blocked ? `<span class="muted">blocked by the global blacklist${i.blocked ? ': ' + esc(i.blocked) : ''}</span>` : `<a href="#" data-hash="${i.hash || i.infohash}">${esc(i.name)}</a>`;
+
+async function api(path, body) {
+  const r = await fetch(path, body === undefined ? {} : {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)});
+  const j = await r.json().catch(() => ({error: r.statusText}));
+  if (!r.ok) throw new Error(j.error || r.statusText);
+  return j;
+}
+function toast(msg, bad, el) { el = el || $('#editor-msg'); if (el) { el.textContent = msg; el.style.color = bad ? 'var(--bad)' : 'var(--muted)'; } if (bad) alert(msg); }
+
+// ---- tabs -------------------------------------------------------------
+let tab = 'overview';
+document.querySelectorAll('nav button').forEach(b => b.onclick = () => {
+  tab = b.dataset.tab;
+  document.querySelectorAll('nav button').forEach(x => x.classList.toggle('active', x === b));
+  document.querySelectorAll('main > section').forEach(s => s.classList.toggle('hidden', s.id !== 'tab-' + tab));
+  refresh(true);
+});
+
+// ---- status -----------------------------------------------------------
+let lastStatus = null;
+async function loadStatus() {
+  const s = await api('/api/status'); lastStatus = s;
+  $('#version').textContent = 'v' + s.version + (s.source ? ' · ' + s.source : '');
+  const c = s.counts, t = s.transmission, cr = s.crawler;
+  const pills = [];
+  if (cr) pills.push([cr.running ? `crawler: ${s.rates.seen_per_min}/min · ${(cr.nodes||0).toLocaleString()} nodes · fetching ${cr.fetching}/${cr.fetching + cr.queue}` : 'crawler: stopped' + (cr.error ? ' (' + cr.error + ')' : ''), cr.running ? (s.rates.seen_per_min > 0 ? 'ok' : 'warn') : 'bad']);
+  else pills.push(['feed: ' + s.rates.seen_per_min + '/min', s.rates.seen_per_min > 0 ? 'ok' : 'warn']);
+  pills.push(['stored: ' + s.store.total.toLocaleString(), '']);
+  pills.push(['blocked: ' + (c.blocked || 0), '']);
+  pills.push(['matched: ' + (c.matched || 0) + ' (' + s.rates.matched_per_min + '/min)', '']);
+  pills.push(['downloading: ' + s.active + (s.max_active ? '/' + s.max_active : ''), '']);
+  if (s.waiting) pills.push(['waiting for a slot: ' + s.waiting, 'warn']);
+  if (s.queued) pills.push(['waiting for your OK: ' + s.queued, 'warn']);
+  if (s.pending_metadata) pills.push(['waiting for metadata: ' + s.pending_metadata, 'warn']);
+  if (s.post_pending) pills.push(['moving files: ' + s.post_pending, 'warn']);
+  pills.push(['finished: ' + (c.finished || 0), '']);
+  pills.push([t.ok ? 'Transmission ' + (t.version || 'ok') : 'Transmission: ' + (t.error || 'down'), t.ok ? 'ok' : 'bad']);
+  pills.push(['rules: ' + s.rules.enabled + '/' + s.rules.total, s.rules.error ? 'bad' : '']);
+  pills.push([s.blacklist.enabled ? 'blacklist: ' + s.blacklist.terms + ' terms' : 'blacklist off', s.blacklist.enabled ? '' : 'warn']);
+  $('#pills').innerHTML = pills.map(([txt, cls]) => `<span class="pill ${cls}">${esc(txt)}</span>`).join('');
+  $('#rules-error').classList.toggle('hidden', !s.rules.error);
+  $('#rules-error').textContent = s.rules.error ? 'rules.toml could not be loaded, the previous settings stay in force: ' + s.rules.error : '';
+  $('#dry-notice').classList.toggle('hidden', !s.dry);
+  $('#last-error').classList.toggle('hidden', !s.last_error);
+  $('#last-error').textContent = s.last_error ? 'Transmission: ' + s.last_error : '';
+}
+
+// ---- downloads, waiting, queue, finished ----------------------------------
+async function loadDownloads() {
+  const d = await api('/api/downloads');
+  $('#dl-note').textContent = d.ok ? (d.items.length ? '' : 'nothing in Transmission from magnetifier') : (d.error || '');
+  $('#downloads tbody').innerHTML = d.items.map(i => {
+    const pct = i.gone ? 0 : Math.round((i.percentDone || 0) * 100);
+    const meta = (i.metadataPercentComplete ?? 1) < 1;
+    let status = i.gone ? 'removed in Transmission' : meta ? 'waiting for metadata' : (i.errorString ? 'error: ' + i.errorString : TR_STATUS[i.status] || i.status);
+    if (i.decision === 'done') status = i.post_busy ? 'moving files…' : (i.status === 6 || i.status === 5 ? 'done, seeding' : 'done, waiting to move');
+    return `<tr><td class="name"><a href="#" data-hash="${i.hash}">${esc(i.name)}</a></td><td>${esc(i.rule || '')}</td>
+      <td><div class="bar"><i style="width:${pct}%"></i></div><span class="muted">${pct}%${i.eta > 0 ? ' · ' + fmtEta(i.eta) + ' left' : ''}</span></td>
+      <td class="num">${fmtSize(i.sizeWhenDone)}</td><td class="num">${i.rateDownload ? fmtSize(i.rateDownload) + '/s' : ''}</td><td>${esc(status)}</td></tr>`;
+  }).join('') || '<tr><td colspan="6" class="muted">—</td></tr>';
+  $('#waiting-block').classList.toggle('hidden', !d.waiting.length);
+  $('#waiting-count').textContent = d.waiting.length ? d.waiting.length + ' waiting (max_active in Settings)' : '';
+  $('#waiting tbody').innerHTML = d.waiting.map(i => `<tr><td>${fmtTime(i.pushed_at)}</td><td class="name">${nameCell(i)}</td><td>${esc(i.rule || '')}</td><td class="num">${fmtSize(i.size)}</td><td class="num">${i.nfiles}</td><td><button class="small" data-dismiss="${i.infohash}">Dismiss</button></td></tr>`).join('');
+  $('#finished tbody').innerHTML = d.finished.map(i => {
+    const p = i.post || {}; const bits = [];
+    if (p.moved?.length) bits.push(p.moved.length + ' moved');
+    if (p.extracted?.length) bits.push(p.extracted.length + ' extracted');
+    if (p.cleaned) bits.push('cleaned up');
+    if (p.errors?.length) bits.push(p.errors.length + ' problem' + (p.errors.length > 1 ? 's' : ''));
+    if (p.note) bits.push(p.note);
+    if (i.decision === 'stalled') bits.push(i.note || '');
+    return `<tr><td>${fmtWhen(i.done_at || i.updated_at)}</td><td class="name"><a href="#" data-hash="${i.infohash}">${esc(i.name)}</a></td><td>${esc(i.rule || '')}</td><td>${tag(i.decision)}</td><td class="muted">${esc(bits.join(' · '))}</td></tr>`;
+  }).join('') || '<tr><td colspan="5" class="muted">—</td></tr>';
+}
+async function loadQueue() {
+  const q = await api('/api/queue');
+  $('#queue-count').textContent = q.items.length ? q.items.length + ' waiting' : 'nothing waiting';
+  $('#queue tbody').innerHTML = q.items.map(i => `<tr><td>${fmtTime(i.seen_at)}</td><td class="name">${nameCell(i)}</td>
+    <td>${esc(i.rule || '')}</td><td class="num">${fmtSize(i.size)}</td><td class="num">${i.nfiles}</td>
+    <td><button class="small primary" data-approve="${i.infohash}">Download</button> <button class="small" data-dismiss="${i.infohash}">Dismiss</button></td></tr>`).join('')
+    || '<tr><td colspan="6" class="muted">Rules with "ask me first" put their matches here.</td></tr>';
+}
+document.addEventListener('click', async e => {
+  const a = e.target.closest('[data-hash]'); if (a) { e.preventDefault(); return showTorrent(a.dataset.hash); }
+  const ap = e.target.closest('[data-approve]'); if (ap) { ap.disabled = true; try { await api('/api/queue/' + ap.dataset.approve + '/approve', {}); } catch (x) { alert(x.message); } return refresh(true); }
+  const di = e.target.closest('[data-dismiss]'); if (di) { di.disabled = true; try { await api('/api/queue/' + di.dataset.dismiss + '/dismiss', {}); } catch (x) { alert(x.message); } return refresh(true); }
+  const dl = e.target.closest('[data-download]'); if (dl) { dl.disabled = true; try { const r = await api('/api/torrent/' + dl.dataset.download + '/download', {}); dl.textContent = r.decision; } catch (x) { alert(x.message); dl.disabled = false; } }
+});
+
+// ---- torrent detail ---------------------------------------------------
+async function showTorrent(hash) {
+  try {
+    const t = await api('/api/torrent/' + hash);
+    const p = t.post;
+    $('#modal-title').textContent = t.name || '(blocked)';
+    $('#modal-body').innerHTML = `<p>${tag(t.decision)} rule: <b>${esc(t.rule || '—')}</b> · ${fmtSize(t.size)} · seen ${fmtWhen(t.seen_at)}${t.tr_id ? ' · Transmission id ' + t.tr_id : ''}${t.has_metainfo ? ' · <span class="tag">metadata on file</span>' : ''}${t.tried ? ' · <span class="tag">tried</span>' : ''}</p>
+      ${t.note ? `<p class="muted">${esc(t.note)}</p>` : ''}
+      ${p ? `<div class="notice">${p.ok ? 'Post-processing done' : 'Post-processing failed'} (${esc(p.mode || '')})${p.moved?.length ? `<ul class="plain">${p.moved.map(m => `<li>${esc(m)}</li>`).join('')}</ul>` : ''}${p.extracted?.length ? '<div>extracted: ' + p.extracted.map(x => esc(x.archive.split(/[\\/]/).pop()) + ' (' + esc(x.method) + ')').join(', ') + '</div>' : ''}${p.errors?.length ? `<ul class="plain">${p.errors.map(m => `<li>${esc(m)}</li>`).join('')}</ul>` : ''}</div>` : ''}
+      <p><code>${esc(t.magnet)}</code></p>
+      ${!NO_DL.includes(t.decision) ? `<p><button class="small primary" data-download="${t.hash}">Download${t.rule && t.rule !== 'manual' ? ' with rule ' + esc(t.rule) : ' all files'}</button></p>` : ''}
+      <table><thead><tr><th>Wanted</th><th>File</th><th class="num">Size</th></tr></thead><tbody>
+      ${t.files.length ? t.files.map(f => `<tr><td>${f.padding ? '<span class="muted">padding</span>' : f.wanted ? '✔' : '<span class="muted">skip</span>'}</td><td class="name">${esc(f.path)}</td><td class="num">${fmtSize(f.size)}</td></tr>`).join('') : '<tr><td colspan="3" class="muted">file list unknown</td></tr>'}
+      </tbody></table>`;
+    $('#modal').classList.remove('hidden');
+  } catch (x) { alert(x.message); }
+}
+function showDialog(title, html) { $('#modal-title').textContent = title; $('#modal-body').innerHTML = html; $('#modal').classList.remove('hidden'); }
+$('#modal-close').onclick = () => $('#modal').classList.add('hidden');
+$('#modal').onclick = e => { if (e.target.id === 'modal') $('#modal').classList.add('hidden'); };
+
+// ---- try a magnet -----------------------------------------------------
+async function tryIt(push, fetchMeta) {
+  const text = $('#try-text').value.trim(); if (!text) return;
+  if (fetchMeta) $('#try-result').innerHTML = '<p class="muted">looking it up in the DHT and fetching the file list (up to a minute)…</p>';
+  try {
+    const r = await api('/api/try', {text, push, fetch: !!fetchMeta});
+    $('#try-result').innerHTML = `<p><b>${esc(r.name || r.hash)}</b> · ${r.files_known ? r.files + ' files, ' + fmtSize(r.size) : 'file list unknown'}${r.blocked ? ' · ' + tag('blocked') + ' by the global blacklist: ' + esc(r.blocked) : ''}${r.stored ? ' · stored as ' + tag(r.stored) : ''}${r.decision ? ' · sent: ' + tag(r.decision) : ''}</p>
+      <table><thead><tr><th>Rule</th><th>Match</th><th>Why</th></tr></thead><tbody>${r.results.map(x => `<tr><td>${esc(x.rule)}${x.enabled ? '' : ' <span class="muted">(off)</span>'}</td><td>${x.match ? '✔' : '—'}</td><td>${esc(x.reason)}</td></tr>`).join('')}</tbody></table>
+      ${r.decision ? '' : `<p>${!r.files_known && lastStatus?.crawler?.running ? '<button class="small" id="try-fetch">Fetch the file list from the DHT</button> ' : ''}${r.rule && !r.blocked ? `<button class="small primary" id="try-rule">Download with rule ${esc(r.rule)}</button> ` : ''}${r.blocked ? '' : '<button class="small" id="try-all">Download all files</button>'}</p>`}`;
+    const b0 = $('#try-fetch'); if (b0) b0.onclick = () => tryIt(null, true);
+    const b1 = $('#try-rule'); if (b1) b1.onclick = () => tryIt('rule');
+    const b2 = $('#try-all'); if (b2) b2.onclick = () => tryIt('all');
+  } catch (x) { $('#try-result').innerHTML = `<div class="error">${esc(x.message)}</div>`; }
+}
+$('#try-btn').onclick = () => tryIt(null);
+$('#try-text').addEventListener('keydown', e => { if (e.key === 'Enter') tryIt(null); });
+
+// ---- rules --------------------------------------------------------------
+let rules = [], defaults = {}, editing = -1;
+const LISTS = ['require_any','require_all','exclude','ext_allow','ext_deny'];
+const TEXTS = ['name','label','destination','regex','regex_exclude','size_min','size_max','file_size_min','file_size_max'];
+const BOOLS = ['enabled','ask','substring','files_need_keywords','files_use_blacklist'];
+const TRI = ['keep_structure','extract'];
+function summary(r) {
+  const parts = [];
+  if (r.require_all?.length) parts.push('all of: ' + r.require_all.join(', '));
+  if (r.require_any?.length) parts.push('any of: ' + r.require_any.join(', '));
+  if (r.exclude?.length) parts.push('not: ' + r.exclude.join(', '));
+  if (r.regex) parts.push('regex: ' + r.regex);
+  return parts.join(' · ') || '—';
+}
+function filesSummary(r) {
+  const p = [];
+  if (r.ext_allow?.length) p.push(r.ext_allow.join(', '));
+  if (r.ext_deny?.length) p.push('skip ' + r.ext_deny.join(', '));
+  if (r.min_allowed_share) p.push('≥' + Math.round(r.min_allowed_share * 100) + '%');
+  if (r.size_min) p.push('≥' + r.size_min); if (r.size_max) p.push('≤' + r.size_max);
+  if (r.file_size_min || r.file_size_max) p.push('files ' + (r.file_size_min ? '≥' + r.file_size_min : '') + (r.file_size_max ? ' ≤' + r.file_size_max : ''));
+  if (r.max_files) p.push('≤' + r.max_files + ' files');
+  if (r.files_need_keywords) p.push('keywords in file names');
+  if (r.destination) p.push('→ ' + r.destination);
+  if (r.move) p.push(r.move === 'all' ? 'move all' : r.move === 'none' ? 'leave' : 'by type');
+  return p.join(' · ') || 'all files';
+}
+async function loadRules() {
+  const r = await api('/api/rules');
+  rules = r.rules; defaults = r.defaults || {};
+  $('#rules tbody').innerHTML = rules.map((x, i) => `<tr${x.enabled === false ? ' style="opacity:.55"' : ''}>
+    <td>${i + 1}</td><td><input type="checkbox" data-toggle="${i}" ${x.enabled === false ? '' : 'checked'}></td>
+    <td><b>${esc(x.name)}</b></td><td>${tag(x.action || 'download')}${x.ask ? ' <span class="tag queued">ask first</span>' : ''}</td>
+    <td>${esc(summary(x))}</td><td>${esc(filesSummary(x))}</td><td class="num">${x._matched}</td>
+    <td style="white-space:nowrap"><button class="small" data-edit="${i}">Edit</button> <button class="small" data-up="${i}">↑</button> <button class="small" data-down="${i}">↓</button></td></tr>`).join('')
+    || '<tr><td colspan="8" class="muted">No rules yet. Add one.</td></tr>';
+}
+async function saveRules(list, msg) {
+  try { const r = await api('/api/rules', {rules: list}); rules = r.rules; toast(msg || 'saved'); await loadRules(); return true; }
+  catch (x) { toast(x.message, true); return false; }
+}
+$('#rules').addEventListener('click', async e => {
+  const b = e.target.closest('button, input'); if (!b) return;
+  if (b.dataset.edit !== undefined) return openEditor(+b.dataset.edit);
+  if (b.dataset.toggle !== undefined) { const l = rules.map(x => ({...x})); l[+b.dataset.toggle].enabled = b.checked; return saveRules(l); }
+  const i = +(b.dataset.up ?? b.dataset.down), j = b.dataset.up !== undefined ? i - 1 : i + 1;
+  if (j < 0 || j >= rules.length) return;
+  const l = rules.map(x => ({...x})); [l[i], l[j]] = [l[j], l[i]]; saveRules(l);
+});
+const routesText = rs => (rs || []).map(r => r.types.join(', ') + ' = ' + r.dir).join('\n');
+function openEditor(i) {
+  editing = i;
+  const r = i >= 0 ? rules[i] : {enabled: true, action: 'download'};
+  $('#editor-title').textContent = i >= 0 ? 'Edit rule: ' + r.name : 'New rule';
+  const ph = f => { const d = defaults[f]; return d === undefined ? '' : 'default: ' + (Array.isArray(d) ? d.join(', ') : f === 'min_allowed_share' ? Math.round(d * 100) : d); };
+  for (const f of [...TEXTS, ...LISTS, 'min_allowed_share', 'max_files']) { const el = $('#f-' + f); el.placeholder = ph(f); }
+  for (const f of TEXTS) $('#f-' + f).value = r[f] ?? '';
+  for (const f of LISTS) $('#f-' + f).value = (r[f] || []).join(', ');
+  for (const f of BOOLS) $('#f-' + f).checked = f === 'enabled' ? r.enabled !== false : (r[f] ?? defaults[f] ?? false) === true;
+  for (const f of TRI) $('#f-' + f).value = r[f] === true ? 'true' : r[f] === false ? 'false' : '';
+  $('#f-action').value = r.action || defaults.action || 'download';
+  $('#f-scope').value = r.scope || defaults.scope || 'both';
+  $('#f-move').value = r.move || '';
+  $('#f-min_allowed_share').value = r.min_allowed_share != null ? Math.round(r.min_allowed_share * 100) : '';
+  $('#f-max_files').value = r.max_files ?? '';
+  $('#f-routes').value = routesText(r.routes);
+  $('#editor-more').open = i >= 0 && !!(r.regex || r.regex_exclude || r.move || r.routes?.length || r.file_size_min || r.file_size_max || r.files_need_keywords || r.files_use_blacklist || r.substring);
+  $('#rule-delete').classList.toggle('hidden', i < 0);
+  $('#test-result').innerHTML = ''; toast('');
+  $('#editor').classList.remove('hidden'); $('#editor').scrollIntoView({behavior: 'smooth'});
+}
+function readEditor() {
+  const r = {};
+  for (const f of TEXTS) { const v = $('#f-' + f).value.trim(); if (v) r[f] = v; }
+  for (const f of LISTS) r[f] = $('#f-' + f).value.split(',').map(s => s.trim()).filter(Boolean);
+  for (const f of BOOLS) r[f] = $('#f-' + f).checked;
+  for (const f of TRI) { const v = $('#f-' + f).value; if (v) r[f] = v === 'true'; }
+  r.action = $('#f-action').value; r.scope = $('#f-scope').value;
+  if ($('#f-move').value) r.move = $('#f-move').value;
+  if ($('#f-min_allowed_share').value !== '') r.min_allowed_share = (+$('#f-min_allowed_share').value) / 100;
+  if ($('#f-max_files').value !== '') r.max_files = +$('#f-max_files').value;
+  const routes = $('#f-routes').value.split('\n').map(s => s.trim()).filter(Boolean); if (routes.length) r.routes = routes;
+  if (editing >= 0 && !r.ext_deny.length && rules[editing].ext_deny && rules[editing].ext_deny.length === 0) r.ext_deny = [];
+  return r;
+}
+$('#rule-add').onclick = () => openEditor(-1);
+$('#rule-cancel').onclick = () => $('#editor').classList.add('hidden');
+$('#rule-save').onclick = async () => {
+  const r = readEditor(); const l = rules.map(x => { const y = {...x}; delete y._matched; return y; });
+  if (editing >= 0) l[editing] = r; else l.push(r);
+  if (await saveRules(l, 'saved to rules.toml')) $('#editor').classList.add('hidden');
+};
+$('#rule-delete').onclick = async () => {
+  if (editing < 0 || !confirm('Delete rule "' + rules[editing].name + '"?')) return;
+  const l = rules.map(x => { const y = {...x}; delete y._matched; return y; }); l.splice(editing, 1);
+  if (await saveRules(l, 'deleted')) $('#editor').classList.add('hidden');
+};
+$('#rule-test').onclick = async () => {
+  $('#test-result').innerHTML = '<p class="muted">testing…</p>';
+  try {
+    const t = await api('/api/rules/test', {rule: readEditor(), scan: 50000, limit: 100});
+    $('#test-result').innerHTML = `<p><b>${t.count}</b> of the last ${t.scanned.toLocaleString()} torrents seen would match${t.tried ? ` (${t.tried} of them already tried under some rule, so they would not be taken again)` : ''}${t.blocked ? `; ${t.blocked} blocked by the global blacklist were skipped` : ''}${t.count > t.matches.length ? '; first ' + t.matches.length + ' shown' : ''}.</p>` +
+      (t.matches.length ? `<table><thead><tr><th>Name</th><th class="num">Size</th><th class="num">Wanted/files</th><th>Was</th></tr></thead><tbody>${t.matches.map(m => `<tr><td class="name"><a href="#" data-hash="${m.hash}">${esc(m.name)}</a></td><td class="num">${fmtSize(m.size)}</td><td class="num">${m.wanted ?? '?'}/${m.files ?? '?'}</td><td>${tag(m.decision)}${m.rule ? ' <span class="muted">' + esc(m.rule) + '</span>' : ''}${m.tried ? ' <span class="tag">tried</span>' : ''}</td></tr>`).join('')}</tbody></table>` : '');
+  } catch (x) { $('#test-result').innerHTML = `<div class="error">${esc(x.message)}</div>`; }
+};
+async function applyHistory(msgEl) {
+  try {
+    const p = await api('/api/history/preview');
+    const per = Object.entries(p.per_rule || {}).map(([k, v]) => `${k}: ${v}`).join(', ');
+    if (!p.matched) { toast(`no untried torrent matches the current rules (${p.scanned.toLocaleString()} looked at)`, false, msgEl); return; }
+    if (!confirm(`${p.matched} untried torrent(s) match the rules (${per}). Queue or download them now?`)) return;
+    const r = await api('/api/history/apply', {});
+    toast(`applied: ${r.matched} match(es), ${JSON.stringify(r.decisions)}`, false, msgEl);
+    refresh(true);
+  } catch (x) { toast(x.message, true, msgEl); }
+}
+$('#rules-apply').onclick = () => applyHistory($('#editor-msg'));
+$('#apply-history').onclick = () => applyHistory($('#maint-msg'));
+
+// ---- feed ---------------------------------------------------------------
+async function loadFeed() {
+  if ($('#feed-pause').checked) return;
+  const f = await api('/api/feed');
+  const q = $('#feed-filter').value.trim().toLowerCase(), hide = $('#feed-hide-blocked').checked;
+  let items = f.items.filter(i => !(hide && i.blocked));
+  if (q) items = items.filter(i => (i.name || '').toLowerCase().includes(q));
+  $('#feed-note').textContent = `${items.length} of the last ${f.items.length} seen`;
+  $('#feed tbody').innerHTML = items.map(i => `<tr><td>${fmtTime(i.t)}</td><td class="name">${nameCell(i)}</td>
+    <td class="num">${fmtSize(i.size)}</td><td class="num">${i.files}</td><td>${i.rule ? esc(i.rule) + ' ' + tag(i.decision) : i.blocked ? tag('blocked') : ''}</td>
+    <td>${NO_DL.includes(i.decision) ? '' : `<button class="small" data-download="${i.hash}">Download</button>`}</td></tr>`).join('')
+    || '<tr><td colspan="6" class="muted">Nothing seen yet. The crawler needs a minute to find its first torrents.</td></tr>';
+}
+$('#feed-filter').oninput = () => loadFeed();
+$('#feed-hide-blocked').onchange = () => loadFeed();
+
+// ---- matches ------------------------------------------------------------
+let decisionsLoaded = false;
+async function loadMatches() {
+  const d = $('#matches-filter').value;
+  const m = await api('/api/matches?limit=300' + (d ? '&decision=' + d : ''));
+  if (!decisionsLoaded) { decisionsLoaded = true; for (const x of m.decisions) { const o = document.createElement('option'); o.value = x; o.textContent = x; $('#matches-filter').appendChild(o); } }
+  $('#matches-note').textContent = m.items.length + ' shown';
+  $('#matches tbody').innerHTML = m.items.map(i => `<tr><td>${fmtTime(i.seen_at)}</td><td class="name">${nameCell(i)}</td>
+    <td>${esc(i.rule || '')}</td><td>${tag(i.decision)}${i.note && i.decision !== 'blocked' ? ' <span class="muted">' + esc(i.note.slice(0, 80)) + '</span>' : ''}</td><td class="num">${fmtSize(i.size)}</td><td class="num">${i.nfiles}</td>
+    <td>${NO_DL.includes(i.decision) ? '' : `<button class="small" data-download="${i.infohash}">Download</button>`}</td></tr>`).join('')
+    || '<tr><td colspan="7" class="muted">—</td></tr>';
+}
+$('#matches-filter').onchange = () => loadMatches();
+
+// ---- settings -------------------------------------------------------------
+const SCHEMA = [
+  ['downloads', 'Downloads: timers, limits and where the files go', [
+    ['destination', 'text', 'Destination folder', 'Where finished files go. Empty = they stay in Transmission and nothing is moved.'],
+    ['move', 'select', 'How to move', 'by_type: each wanted file to its route or the destination; all: the whole torrent folder as it is; none: leave it', ['by_type','all','none']],
+    ['routes', 'routes', 'By file type', 'One per line, tried from the top: iso, img = /data/iso'],
+    ['keep_structure', 'bool', 'Keep the torrent\'s folders when moving by type', ''],
+    ['extract', 'bool', 'Extract archives after moving', 'zip and tar with Python itself; rar and 7z need unrar / 7z on the box'],
+    ['extract_into_folder', 'bool', 'Extract into a folder named after the archive', ''],
+    ['delete_archives', 'bool', 'Delete the archive (all parts) after a successful extraction', ''],
+    ['extract_timeout', 'int', 'Seconds an extraction may take', 'Then it is given up on and the archive is left as it is. Nothing is retried.'],
+    ['on_collision', 'select', 'When the target file exists', '', ['rename','skip','overwrite']],
+    ['when_done', 'select', 'When a download is complete', 'move: stop it and move the files at once; seed: wait until Transmission says it has finished seeding', ['move','seed']],
+    ['seed_hours', 'int', 'With "seed": move anyway after this many hours', '0 = wait for Transmission'],
+    ['max_active', 'int', 'Downloads at once', '0 = no limit; further matches wait for a free slot'],
+    ['stall_hours', 'int', 'Drop a download with no progress for this many hours', '0 = never; the torrent and its data are removed'],
+    ['metadata_timeout', 'int', 'Seconds a magnet may wait for its metadata in Transmission', 'Only for torrents without metadata on file (outside feeds); then it is removed'],
+    ['poll_interval', 'int', 'Seconds between looks at Transmission', ''],
+  ]],
+  ['transmission', 'Transmission', [
+    ['url', 'text', 'RPC address', 'http://127.0.0.1:9091/transmission/rpc'],
+    ['user', 'text', 'User', ''], ['password', 'text', 'Password', ''],
+    ['staging_dir', 'text', 'Staging folder (as Transmission sees it)', 'Where downloads land before they are moved; empty = Transmission\'s own download folder'],
+    ['staging_dir_local', 'text', 'The same folder as magnetifier sees it', 'Only when Transmission runs elsewhere (a container); empty = same path'],
+  ]],
+  ['crawler', 'Crawler: our own DHT crawler', [
+    ['enabled', 'bool', 'Run the crawler', 'A restart of magnetifier is needed to switch it on or off'],
+    ['max_rps', 'int', 'DHT queries per second', 'Keep it low behind a home router; 60 is plenty'],
+    ['fetch_concurrency', 'int', 'Metadata fetches at once', 'The bottleneck: raise it on a good line (a restart applies it)'],
+    ['fetch_timeout', 'int', 'Seconds per peer', ''],
+    ['fetch_peers', 'int', 'Peers to try per torrent', ''],
+    ['fetch_attempts', 'int', 'Tries for a torrent whose metadata could not be fetched', '0 = once only'],
+    ['fetch_retry_hours', 'int', 'Hours between those tries', ''],
+    ['max_fetch_queue', 'int', 'Fetch queue size', 'Hashes beyond it are dropped; they come by again (a restart applies it)'],
+    ['port', 'int', 'UDP port', '0 = any; forward a fixed one on the router to also receive announces (restart)'],
+    ['bootstrap', 'list', 'Bootstrap nodes', 'host:port, one per line'],
+    ['source', 'text', 'Outside feed', 'zmq://host:port (magnetico), jsonl:FILE or sqlite:FILE; empty = none (restart)'],
+  ]],
+  ['blacklist', 'Global blacklist', [
+    ['enabled', 'bool', 'On', 'Any hit rejects the whole torrent before the rules see it; its name is not shown on the page'],
+    ['scope', 'select', 'Look in', '', ['both','name','files']],
+    ['words', 'list', 'Words and phrases', 'One per line. Whole words after case folding: "girl" does not hit "girls" (that is what substrings are for)'],
+    ['substrings', 'list', 'Substrings', 'One per line, anywhere inside a word: "sex" also hits "sexy" and "essex"'],
+    ['regex', 'list', 'Regular expressions', 'One per line, case-insensitive, on the original name and paths'],
+  ]],
+  ['magnetifier', 'General', [
+    ['web', 'text', 'Page address', 'host:port; empty = no page (restart)'],
+    ['db', 'text', 'Store file', 'restart'], ['log', 'text', 'Log file', 'JSON lines; empty = stdout only (restart)'],
+    ['log_all', 'bool', 'Log every torrent seen', ''], ['commit_every', 'float', 'Seconds between commits', ''],
+    ['history_days', 'int', 'Drop untried torrents older than this many days', '0 = keep everything; checked once an hour'],
+  ]],
+];
+let settingsData = null;
+function renderSettings() {
+  const s = settingsData;
+  $('#settings').innerHTML = SCHEMA.map(([sec, title, fields], idx) => `<details class="section" data-section="${sec}"${idx === 0 ? ' open' : ''}><summary>${esc(title)}${sec === 'crawler' ? `<span>${s._crawler_running ? 'running' : 'not running'}</span>` : sec === 'downloads' ? `<span>${s.downloads.destination ? '→ ' + esc(s.downloads.destination) : 'no destination set'}</span>` : sec === 'blacklist' ? `<span>${s.blacklist.words.length + s.blacklist.substrings.length + s.blacklist.regex.length} terms</span>` : ''}</summary><div class="body">
+    <div class="grid">${fields.map(([k, type, label, help, choices]) => {
+      const v = s[sec][k]; const id = `s-${sec}-${k}`;
+      let input;
+      if (type === 'bool') input = `<label style="display:inline-flex;gap:6px;align-items:center;color:var(--ink);font-size:13px"><input type="checkbox" id="${id}"${v ? ' checked' : ''}> ${esc(label)}</label>`;
+      else if (type === 'select') input = `<label>${esc(label)}</label><select id="${id}">${choices.map(c => `<option value="${c}"${c === v ? ' selected' : ''}>${c}</option>`).join('')}</select>`;
+      else if (type === 'list') input = `<label>${esc(label)}</label><textarea id="${id}" rows="${k === 'words' ? 8 : 3}">${esc((v || []).join('\n'))}</textarea>`;
+      else if (type === 'routes') input = `<label>${esc(label)}</label><textarea id="${id}" rows="3">${esc(routesText(v))}</textarea>`;
+      else input = `<label>${esc(label)}</label><input type="${type === 'text' ? 'text' : 'number'}" id="${id}" value="${esc(v ?? '')}"${type === 'float' ? ' step="0.1"' : ''}>`;
+      return `<div class="field"${type === 'list' || type === 'routes' ? ' style="grid-column:1 / -1"' : ''}>${input}${help ? `<div class="help">${esc(help)}</div>` : ''}</div>`;
+    }).join('')}</div>
+    <div class="row" style="margin-top:12px"><button class="small primary" data-save="${sec}">Save</button><span class="muted" id="s-msg-${sec}"></span></div>
+  </div></details>`).join('');
+  if (s._tools) { const d = $('[data-section=downloads] .row'); d.insertAdjacentHTML('beforeend', `<span class="help">tools on the box: 7z ${s._tools['7z'] ? 'found' : 'missing'}, unrar ${s._tools.unrar ? 'found' : 'missing'}</span>`); }
+  $('#store-info').textContent = lastStatus ? `store: ${lastStatus.store.total.toLocaleString()} torrents, ${lastStatus.store.untried.toLocaleString()} untried, ${fmtSize(lastStatus.store.db_bytes)}; crawler tried ${lastStatus.store.seen.attempted.toLocaleString()} metadata fetches, ${lastStatus.store.seen.fetched.toLocaleString()} succeeded` : '';
+}
+async function loadSettings() { settingsData = await api('/api/settings'); renderSettings(); }
+$('#settings').addEventListener('click', async e => {
+  const b = e.target.closest('[data-save]'); if (!b) return;
+  const sec = b.dataset.save, fields = SCHEMA.find(x => x[0] === sec)[2], values = {};
+  for (const [k, type] of fields) {
+    const el = $(`#s-${sec}-${k}`);
+    if (type === 'bool') values[k] = el.checked;
+    else if (type === 'list' || type === 'routes') values[k] = el.value.split('\n').map(x => x.trim()).filter(Boolean);
+    else values[k] = el.value;
+  }
+  b.disabled = true;
+  try { settingsData = await api('/api/settings', {section: sec, values}); const open = [...document.querySelectorAll('details.section')].filter(d => d.open).map(d => d.dataset.section); renderSettings(); document.querySelectorAll('details.section').forEach(d => d.open = open.includes(d.dataset.section)); toast('saved', false, $('#s-msg-' + sec)); }
+  catch (x) { toast(x.message, true, $('#s-msg-' + sec)); }
+  b.disabled = false;
+});
+$('#reset-tried').onclick = () => {
+  showDialog('Reset the tried flags?', `<p>Every torrent that is not in Transmission right now becomes untried again: its decision and rule are forgotten. Afterwards the rules may take them again, <b>including torrents that were already downloaded and moved</b>, which means re-downloads.</p>
+    <p><label><input type="checkbox" id="reset-apply" checked> Apply the rules to everything seen right away</label></p>
+    <div class="row"><button class="small danger" id="reset-go">Reset${lastStatus ? ' ' + lastStatus.store.total.toLocaleString() + ' torrents' : ''}</button><button class="small" id="reset-no">Cancel</button><span class="muted" id="reset-msg"></span></div>`);
+  $('#reset-no').onclick = () => $('#modal').classList.add('hidden');
+  $('#reset-go').onclick = async () => {
+    $('#reset-go').disabled = true;
+    try { const r = await api('/api/history/reset', {confirm: 'reset', apply: $('#reset-apply').checked}); $('#reset-msg').textContent = `reset ${r.reset} torrent(s)` + (r.applied ? `; ${r.applied.matched} match(es) taken: ${JSON.stringify(r.applied.decisions)}` : ''); refresh(true); }
+    catch (x) { $('#reset-msg').textContent = x.message; $('#reset-go').disabled = false; }
+  };
+};
+$('#prune-btn').onclick = async () => {
+  const days = +$('#prune-days').value; if (!(days > 0)) return;
+  if (!confirm(`Drop untried torrents seen more than ${days} days ago?`)) return;
+  try { const r = await api('/api/history/prune', {days}); toast(`dropped ${r.pruned} torrent(s)`, false, $('#maint-msg')); refresh(true); } catch (x) { toast(x.message, true, $('#maint-msg')); }
+};
+
+// ---- refresh loop -------------------------------------------------------
+let tickN = 0;
+async function refresh(force) {
+  try {
+    if (force || tickN % 3 === 0) await loadStatus();
+    if (tab === 'overview' && (force || tickN % 3 === 0)) { await loadDownloads(); await loadQueue(); }
+    if (tab === 'rules' && force) await loadRules();
+    if (tab === 'feed' && (force || tickN % 2 === 0)) await loadFeed();
+    if (tab === 'matches' && (force || tickN % 10 === 0)) await loadMatches();
+    if (tab === 'settings' && force) await loadSettings();
+  } catch (x) { $('#pills').innerHTML = `<span class="pill bad">page cannot reach magnetifier: ${esc(x.message)}</span>`; }
+  tickN++;
+}
+refresh(true);
+setInterval(() => refresh(false), 1000);
+</script>
+</body>
+</html>

@@ -1,0 +1,16 @@
+# your own settings and rules (copy rules.example.toml to start)
+rules.toml
+*.toml.tmp
+# local state
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.log
+capture/
+*.torrent
+.tmp/
+.secrets/
+# tooling
+.venv/
+.claude/
+__pycache__/

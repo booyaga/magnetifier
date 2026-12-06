@@ -1,0 +1,113 @@
+# magnetifier settings and rules. Paths are relative to this file.
+# The web page rewrites this file, so comments outside this header do not
+# survive. Sections: [magnetifier] [crawler] [transmission] [downloads]
+# [blacklist] [defaults] and one [[rule]] per rule, tried in order; the first
+# that matches decides.
+#
+# Keywords match whole words after NFKC + casefold; "blade runner" is a
+# phrase; substring = true matches inside words. regex / regex_exclude run
+# on the original name and paths, case-insensitively. exclude always wins.
+# ext_allow / ext_deny take extensions ("jpg") or patterns ("r[0-9][0-9]").
+# min_allowed_share is the share of bytes that must be in wanted files;
+# size_min / size_max apply to the wanted bytes; file_size_min / _max to
+# each file. files_need_keywords takes only files whose own name has the
+# keywords; files_use_blacklist leaves out files with a blacklist word
+# instead of rejecting the torrent. ask = true puts matches in the queue on
+# the page. destination / routes / move / keep_structure / extract say where
+# the files go when done (defaults in [downloads]).
+
+[magnetifier]
+db = "magnetifier.sqlite3"
+web = "0.0.0.0:5190"
+log = ""
+log_all = false
+commit_every = 2.0
+history_days = 0
+
+# Our own DHT crawler. source adds an outside feed (magnetico zmq://, jsonl:FILE, sqlite:FILE).
+[crawler]
+enabled = true
+port = 0
+max_rps = 60
+fetch_concurrency = 40
+fetch_timeout = 20
+fetch_peers = 6
+fetch_attempts = 2
+fetch_retry_hours = 6
+max_fetch_queue = 1000
+bootstrap = ["router.bittorrent.com:6881", "dht.transmissionbt.com:6881", "router.utorrent.com:6881", "dht.libtorrent.org:25401", "dht.aelitis.com:6881"]
+source = ""
+
+# staging_dir is where Transmission downloads; staging_dir_local the same folder as this program sees it.
+[transmission]
+url = "http://127.0.0.1:9091/transmission/rpc"
+user = ""
+password = ""
+staging_dir = ""
+staging_dir_local = ""
+
+# Timers, limits and what happens to the files when a download is done.
+[downloads]
+poll_interval = 5
+metadata_timeout = 600
+stall_hours = 48
+max_active = 0
+when_done = "move"
+seed_hours = 0
+destination = ""
+move = "by_type"
+routes = []
+keep_structure = false
+extract = true
+extract_into_folder = true
+extract_timeout = 1800
+delete_archives = true
+on_collision = "rename"
+
+# The global blacklist: any hit rejects the torrent before the rules see it.
+[blacklist]
+enabled = true
+scope = "both"
+words = ["people", "person", "persons", "man", "men", "woman", "women", "girl", "girls", "boy", "boys", "child", "children", "kid", "kids", "baby", "babies", "toddler", "infant", "teen", "teens", "teenager", "teenagers", "young", "youth", "minor", "minors", "underage", "preteen", "preteens", "tween", "tweens", "schoolgirl", "schoolgirls", "schoolboy", "schoolboys", "student", "students", "coed", "coeds", "daughter", "son", "sister", "brother", "mom", "mommy", "mother", "dad", "daddy", "father", "family", "wife", "husband", "girlfriend", "boyfriend", "stepmom", "stepdad", "stepsis", "stepsister", "stepbro", "stepbrother", "lady", "ladies", "guy", "guys", "dude", "chick", "chicks", "babe", "babes", "model", "models", "idol", "idols", "gravure", "cosplay", "cosplayer", "bikini", "lingerie", "swimsuit", "selfie", "selfies", "leak", "leaked", "leaks", "onlyfans", "patreon", "fansly", "dating", "escort", "escorts", "massage", "webcam", "camgirl", "camgirls", "cam", "cams", "stripper", "striptease", "strip", "twink", "twinks", "jock", "jocks", "femboy", "trap", "sex", "sexy", "sexual", "porn", "porno", "pornography", "xxx", "nude", "nudes", "nudist", "nudism", "naked", "erotic", "erotica", "hentai", "ecchi", "hardcore", "softcore", "fetish", "bdsm", "bondage", "kink", "kinky", "anal", "oral", "blowjob", "handjob", "cumshot", "creampie", "gangbang", "orgy", "threesome", "milf", "dilf", "gilf", "mature", "granny", "amateur", "homemade", "voyeur", "upskirt", "hidden cam", "spycam", "spy cam", "incest", "taboo", "rape", "raped", "forced", "abuse", "abused", "molest", "molested", "pedo", "pedophile", "paedophile", "loli", "lolita", "lolicon", "shota", "shotacon", "cp", "pthc", "ptsc", "hussyfan", "kingpass", "babyshivid", "childlover", "kidzilla", "qqaazz", "raygold", "r@ygold", "jailbait", "nymphet", "nymphets", "pedo bear", "csam", "csem", "zoophilia", "bestiality", "beastiality", "snuff", "gore", "torture", "necro", "lesbian", "lesbians", "gay", "shemale", "ladyboy", "tranny", "trans", "pussy", "cock", "dick", "tits", "boobs", "booty", "ass", "whore", "slut", "sluts", "bitch", "hooker", "nsfw", "uncensored", "playboy", "penthouse", "hustler", "brazzers", "bangbros", "naughty america", "reality kings", "pornhub", "xvideos", "xhamster", "redtube", "youporn", "jav", "javhd", "fc2", "caribbeancom", "1pondo", "tokyo hot", "heyzo", "s-cute", "swag", "nakenbilder", "naken", "jente", "jenter", "gutt", "gutter", "barn", "kvinne", "kvinner", "mann", "menn", "dame", "damer", "pike", "piker", "tenåring", "tenåringer", "ungdom", "knull", "knulle", "pule", "pupper", "rumpe", "tjej", "tjejer", "kille", "killar", "flicka", "flickor", "pojke", "pojkar", "knulla", "pige", "piger", "dreng", "drenge", "kvinde", "kvinder", "kneppe", "mädchen", "maedchen", "junge", "jungen", "frau", "frauen", "männer", "maenner", "kinder", "kind", "nackt", "fick", "ficken", "geil", "reife", "hausfrau", "teenie", "teenies", "schulmädchen", "schulmaedchen", "schlampe", "niña", "niñas", "niño", "niños", "chica", "chicas", "chico", "chicos", "mujer", "mujeres", "hombre", "hombres", "sexo", "desnuda", "desnudo", "follando", "putas", "puta", "menina", "meninas", "menino", "mulher", "mulheres", "homem", "novinha", "novinhas", "putaria", "pelada", "ragazza", "ragazze", "ragazzo", "donna", "donne", "uomo", "uomini", "sesso", "nuda", "troia", "fille", "filles", "garçon", "garcon", "femme", "femmes", "homme", "hommes", "nue", "nues", "sexe", "baise", "salope", "порно", "секс", "голая", "голые", "девушка", "девушки", "девочка", "девочки", "мальчик", "женщина", "женщины", "мужчина", "малолетка", "школьница", "ебля", "трах", "dziewczyna", "dziewczyny", "dziewczynka", "chłopiec", "kobieta", "kobiety", "mężczyzna", "seks", "nagie", "ruchanie", "meisje", "meisjes", "jongen", "jongens", "vrouw", "vrouwen", "mannen", "neuken", "naakt", "kız", "kızlar", "kadın", "erkek", "çocuk", "سكس", "جنس", "بنت", "بنات", "نيك", "सेक्स", "लड़की", "चुदाई", "女孩", "少女", "美女", "女人", "男人", "性爱", "做爱", "色情", "成人", "萝莉", "幼女", "裸体", "自拍", "人妻", "熟女", "情色", "巨乳", "制服", "无码", "無修正", "写真集", "グラビア", "アイドル", "女子高生", "女の子", "女子", "美少女", "エロ", "裸", "ヌード", "素人", "섹스", "야동", "소녀", "여자", "남자", "여고생", "야한", "โป๊", "เซ็กส์", "เด็ก", "สาว"]
+substrings = ["sex", "porn", "xxx", "nude", "nudist", "naked", "erotic", "hentai", "fetish", "bdsm", "milf", "incest", "pedo", "paedo", "loli", "shota", "pthc", "ptsc", "jailbait", "nymph", "cumshot", "blowjob", "handjob", "creampie", "gangbang", "orgasm", "fuck", "pussy", "whore", "slut", "teen", "girl", "child", "lesbian", "shemale", "ladyboy", "onlyfans", "camgirl", "stepmom", "stepsis", "escort", "stripper", "hooker"]
+regex = ["\\b\\d{1,2}\\s?(?:yo|y/o|yrs?|years?[\\s-]?old|jahre|ans|años|år|лет)\\b", "\\b(?:1[0-7])\\s?(?:y|yo|year|yr)\\b", "\\bu[- ]?18\\b", "\\bunder\\s?(?:age|18|21)\\b", "\\b(?:18|21)\\s?\\+", "\\b[a-z]+\\.\\d{2}\\.\\d{2}\\.\\d{2}\\.", "\\b(?:xxx|nsfw)\\b"]
+
+# Defaults for every rule; any rule key except name may go here.
+[defaults]
+action = "download"
+scope = "both"
+ext_deny = ["exe", "msi", "bat", "cmd", "scr", "com", "vbs", "js", "lnk"]
+min_allowed_share = 0.0
+
+[[rule]]
+name = "linux-iso"
+require_any = ["ubuntu", "debian", "linuxmint", "fedora"]
+exclude = ["beta", "daily", "rc", "alpha"]
+ext_allow = ["iso"]
+min_allowed_share = 0.99
+size_min = "500 MB"
+size_max = "8 GB"
+max_files = 5
+label = "iso"
+
+[[rule]]
+name = "doom-shareware"
+require_all = ["doom", "shareware"]
+ext_allow = ["wad", "exe", "txt", "zip"]
+ext_deny = []
+label = "doom"
+
+[[rule]]
+name = "photo-packs"
+require_any = ["wallpaper", "wallpapers", "landscapes", "nature", "photos", "pictures"]
+ext_allow = ["jpg", "jpeg", "png", "webp", "avif", "heic"]
+min_allowed_share = 0.9
+size_max = "20 GB"
+file_size_min = "200 KB"
+label = "photos"
+
+[[rule]]
+name = "watch-archives"
+action = "log"
+require_any = ["archive", "collection"]
+ext_allow = ["zip", "rar", "7z", "r[0-9][0-9]", "*.7z.[0-9][0-9][0-9]"]

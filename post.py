@@ -1,0 +1,368 @@
+"""Post-processing: when a download is done, move the wanted files where they
+belong (each file by its type, or the whole torrent folder as it is), extract
+archives, remove the torrent from Transmission and delete what it left in
+the staging folder.
+
+Every step is tried once. An archive that will not extract with the one or
+two methods available is left as it is and noted; nothing is retried later.
+Only paths inside the staging folder are ever deleted.
+"""
+from __future__ import annotations
+
+import os
+import queue
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable
+
+from matching import Rule, ext_matches
+from transmission import Transmission, TransmissionError
+
+_PART_RAR = re.compile(r"^(?P<stem>.+)\.part(?P<n>\d+)\.rar$", re.I)
+_RNN = re.compile(r"^(?P<stem>.+)\.r\d\d$", re.I)
+_SEVEN_PART = re.compile(r"^(?P<stem>.+)\.7z\.(?P<n>\d{3})$", re.I)
+_ZIP_PART = re.compile(r"^(?P<stem>.+)\.z\d\d$", re.I)
+_TAR = re.compile(r"^(?P<stem>.+?)\.(tar|tar\.gz|tgz|tar\.bz2|tbz2|tar\.xz|txz|tar\.zst)$", re.I)
+
+
+def archive_kind(name: str) -> tuple[str | None, bool, str]:
+    """(kind, is_first_part, stem) for zip / tar / rar / 7z names, else (None, False, "")."""
+    base = name.rsplit("/", 1)[-1]
+    low = base.lower()
+    m = _PART_RAR.match(base)
+    if m:
+        return "rar", int(m.group("n")) == 1, m.group("stem")
+    if _RNN.match(base):
+        return "rar", False, _RNN.match(base).group("stem")
+    if low.endswith(".rar"):
+        return "rar", True, base[:-4]
+    m = _SEVEN_PART.match(base)
+    if m:
+        return "7z", int(m.group("n")) == 1, m.group("stem")
+    if low.endswith(".7z"):
+        return "7z", True, base[:-3]
+    if _ZIP_PART.match(base):
+        return "zip", False, _ZIP_PART.match(base).group("stem")
+    if low.endswith(".zip"):
+        return "zip", True, base[:-4]
+    m = _TAR.match(base)
+    if m:
+        return "tar", True, m.group("stem")
+    return None, False, ""
+
+
+def companion_parts(path: Path) -> list[Path]:
+    """The other parts of a multi-part archive next to `path` (existing files)."""
+    kind, _, stem = archive_kind(path.name)
+    if not kind or not path.parent.is_dir():
+        return []
+    out = []
+    for p in path.parent.iterdir():
+        if p == path or not p.is_file():
+            continue
+        k2, _, stem2 = archive_kind(p.name)
+        if k2 == kind and stem2.lower() == stem.lower():
+            out.append(p)
+    return out
+
+
+def find_tool(*names: str) -> str | None:
+    for n in names:
+        p = shutil.which(n)
+        if p:
+            return p
+    return None
+
+
+def extract_archive(path: Path, into: Path, timeout: float) -> tuple[bool, str, str]:
+    """Tries the one or two methods that fit the archive, each once.
+    Returns (ok, method, error)."""
+    kind, first, _ = archive_kind(path.name)
+    if not kind:
+        return False, "", "not an archive"
+    if not first:
+        return False, "", "not the first part"
+    py = sys.executable
+    seven = find_tool("7z", "7zz", "7za")
+    unrar = find_tool("unrar")
+    seven_cmd = [seven, "x", "-y", "-p", f"-o{into}", str(path)] if seven else None
+    methods: list[tuple[str, list[str] | None]] = []
+    if kind == "zip":
+        methods = [("zipfile", [py, "-m", "zipfile", "-e", str(path), str(into)]), ("7z", seven_cmd)]
+    elif kind == "tar":
+        methods = [("tarfile", [py, "-m", "tarfile", "-e", str(path), str(into)]), ("7z", seven_cmd)]
+    elif kind == "rar":
+        methods = [("unrar", [unrar, "x", "-y", "-o+", "-p-", str(path), str(into) + os.sep] if unrar else None),
+                   ("7z", seven_cmd)]
+    elif kind == "7z":
+        methods = [("7z", seven_cmd)]
+    into.mkdir(parents=True, exist_ok=True)
+    last = ""
+    for name, cmd in methods:
+        if not cmd:
+            continue
+        try:
+            r = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               timeout=timeout)
+        except subprocess.TimeoutExpired:
+            last = f"{name}: timed out after {int(timeout)}s"
+            continue
+        except OSError as e:
+            last = f"{name}: {e}"
+            continue
+        if r.returncode == 0:
+            return True, name, ""
+        tail = r.stdout.decode("utf-8", "replace").strip().splitlines()[-3:]
+        last = f"{name}: exit {r.returncode}: {' | '.join(t.strip() for t in tail)}"
+    return False, "", last or f"no tool for {kind} archives (install p7zip / unrar)"
+
+
+def unique_path(target: Path, policy: str) -> Path | None:
+    """Where to put a file when the target may exist. None = skip it."""
+    if not target.exists():
+        return target
+    if policy == "skip":
+        return None
+    if policy == "overwrite":
+        if target.is_dir() and not target.is_symlink():
+            shutil.rmtree(target)
+        else:
+            target.unlink()
+        return target
+    stem, suffix = target.stem, target.suffix
+    if target.is_dir():
+        stem, suffix = target.name, ""
+    for n in range(2, 1000):
+        cand = target.with_name(f"{stem} ({n}){suffix}")
+        if not cand.exists():
+            return cand
+    raise OSError(f"no free name for {target}")
+
+
+def route_dir(path: str, routes: list[dict], default: str) -> str:
+    for r in routes or []:
+        if ext_matches(path, r.get("types") or []):
+            return str(r.get("dir") or default)
+    return default
+
+
+def local_path(remote_dir: str, staging_remote: str, staging_local: str) -> Path:
+    """Transmission's download folder as magnetifier sees it."""
+    remote_dir = str(remote_dir or "")
+    if staging_remote and staging_local:
+        base = staging_remote.rstrip("/\\")
+        if remote_dir == base or remote_dir.startswith(base + "/") or remote_dir.startswith(base + "\\"):
+            rel = remote_dir[len(base):].lstrip("/\\")
+            return Path(staging_local) / rel if rel else Path(staging_local)
+    return Path(remote_dir)
+
+
+@dataclass
+class PostJob:
+    infohash: str
+    name: str
+    tr_id: int
+    rule: Rule | None
+    files: list[tuple[str, int]]       # Transmission's file names, relative to download_dir
+    wanted: list[int]
+    download_dir: str                  # as Transmission reports it
+    submitted_at: float = field(default_factory=time.time)
+
+
+def _effective(job: PostJob, downloads: dict) -> dict:
+    r = job.rule
+    return {
+        "mode": (r.move if r and r.move else str(downloads.get("move") or "by_type")),
+        "destination": (r.destination if r and r.destination else str(downloads.get("destination") or "")),
+        "routes": list((r.routes if r else []) or []) + list(downloads.get("routes") or []),
+        "keep_structure": (r.keep_structure if r and r.keep_structure is not None
+                           else bool(downloads.get("keep_structure", False))),
+        "extract": (r.extract if r and r.extract is not None else bool(downloads.get("extract", True))),
+        "extract_into_folder": bool(downloads.get("extract_into_folder", True)),
+        "extract_timeout": float(downloads.get("extract_timeout", 1800)),
+        "delete_archives": bool(downloads.get("delete_archives", True)),
+        "on_collision": str(downloads.get("on_collision") or "rename"),
+    }
+
+
+def _extract_moved(targets: list[Path], eff: dict, res: dict) -> None:
+    for target in targets:
+        if not target.is_file():
+            continue
+        kind, first, stem = archive_kind(target.name)
+        if not kind or not first:
+            continue
+        into = target.parent / stem if eff["extract_into_folder"] else target.parent
+        ok, method, err = extract_archive(target, into, eff["extract_timeout"])
+        if ok:
+            res["extracted"].append({"archive": str(target), "into": str(into), "method": method})
+            if eff["delete_archives"]:
+                for p in [target, *companion_parts(target)]:
+                    try:
+                        p.unlink()
+                        res["deleted"].append(str(p))
+                    except OSError as e:
+                        res["errors"].append(f"delete {p.name}: {e}")
+        else:
+            res["errors"].append(f"extract {target.name}: {err} (left as it is)")
+
+
+def run_job(job: PostJob, downloads: dict, transmission: dict, tr: Transmission | None,
+            log: Callable[..., None] | None = None) -> dict:
+    """Moves, extracts, cleans. Returns a result dict that the store keeps."""
+    eff = _effective(job, downloads)
+    res: dict = {"ok": False, "mode": eff["mode"], "moved": [], "extracted": [], "deleted": [], "errors": [],
+                 "removed": False, "cleaned": False, "note": "", "started": int(time.time())}
+    if eff["mode"] == "none" or not eff["destination"]:
+        res["ok"] = True
+        res["note"] = "left in Transmission (no destination)" if eff["mode"] != "none" else "left in Transmission"
+        return res
+    if not job.files:
+        res["errors"].append("no file list")
+        return res
+    staging = local_path(job.download_dir, transmission.get("staging_dir", ""), transmission.get("staging_dir_local", ""))
+    if not staging.is_dir():
+        res["errors"].append(f"staging folder not found here: {staging}")
+        return res
+    top_name = job.files[0][0].split("/", 1)[0]
+    top = staging / top_name
+    try:
+        if top.resolve().parent != staging.resolve() or not top_name or top_name in (".", ".."):
+            res["errors"].append(f"refusing to touch {top}")
+            return res
+    except OSError as e:
+        res["errors"].append(f"cannot resolve {top}: {e}")
+        return res
+    if not top.exists():
+        res["errors"].append(f"nothing at {top}")
+        return res
+    dest = Path(eff["destination"])
+    try:
+        if dest.resolve() == staging.resolve():
+            res["errors"].append("destination is the staging folder")
+            return res
+    except OSError:
+        pass
+
+    def remove_from_transmission(delete_data: bool) -> None:
+        if tr is None:
+            return
+        try:
+            tr.remove([job.tr_id], delete_data=delete_data)
+            res["removed"] = True
+        except TransmissionError as e:
+            res["errors"].append(f"transmission remove: {e}")
+
+    if eff["mode"] == "all":
+        try:
+            dest.mkdir(parents=True, exist_ok=True)
+            target = unique_path(dest / top.name, eff["on_collision"])
+            if target is None:
+                res["errors"].append(f"{dest / top.name} exists; skipped")
+                return res
+            shutil.move(str(top), str(target))
+            res["moved"].append(str(target))
+        except OSError as e:
+            res["errors"].append(f"move {top.name}: {e}")
+            return res
+        if eff["extract"]:
+            found = [target] if target.is_file() else [Path(d) / f for d, _, fs in os.walk(target) for f in fs]
+            _extract_moved(found, eff, res)
+        remove_from_transmission(delete_data=False)
+        res["ok"] = True
+        res["cleaned"] = not top.exists()
+        return res
+
+    # by type
+    targets: list[Path] = []
+    all_moved = True
+    for i in job.wanted:
+        if i < 0 or i >= len(job.files):
+            continue
+        path, _ = job.files[i]
+        src = staging / path
+        if not src.is_file():
+            res["errors"].append(f"missing: {path}" + (" (still .part)" if src.with_name(src.name + ".part").exists() else ""))
+            all_moved = False
+            continue
+        ddir = Path(route_dir(path, eff["routes"], eff["destination"]))
+        rel = Path(path) if eff["keep_structure"] else Path(Path(path).name)
+        try:
+            target = unique_path(ddir / rel, eff["on_collision"])
+            if target is None:
+                res["errors"].append(f"{ddir / rel} exists; skipped")
+                all_moved = False
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(src), str(target))
+            res["moved"].append(str(target))
+            targets.append(target)
+        except OSError as e:
+            res["errors"].append(f"move {path}: {e}")
+            all_moved = False
+    if eff["extract"]:
+        _extract_moved(targets, eff, res)
+    if all_moved:
+        remove_from_transmission(delete_data=True)
+        try:
+            if top.exists():
+                if top.is_dir() and not top.is_symlink():
+                    shutil.rmtree(top)
+                else:
+                    top.unlink()
+            res["cleaned"] = True
+        except OSError as e:
+            res["errors"].append(f"clean up {top.name}: {e}")
+        res["ok"] = True
+    else:
+        res["note"] = "some files could not be moved; the torrent and its folder are left as they are"
+    if log:
+        log("post", hash=job.infohash, name=job.name, ok=res["ok"], moved=len(res["moved"]),
+            extracted=len(res["extracted"]), errors=res["errors"][:5])
+    return res
+
+
+class PostWorker:
+    """Runs post-processing jobs one at a time in a thread."""
+
+    def __init__(self, tr: Transmission | None, log: Callable[..., None] | None,
+                 on_done: Callable[[PostJob, dict], None]):
+        self.tr = tr
+        self.log = log
+        self.on_done = on_done
+        self.q: queue.Queue = queue.Queue()
+        self.busy: str | None = None
+        self.done = 0
+        self.thread = threading.Thread(target=self._run, name="post", daemon=True)
+
+    def start(self) -> None:
+        self.thread.start()
+
+    def submit(self, job: PostJob, downloads: dict, transmission: dict) -> None:
+        self.q.put((job, dict(downloads), dict(transmission)))
+
+    def pending(self) -> int:
+        return self.q.qsize() + (1 if self.busy else 0)
+
+    def _run(self) -> None:
+        while True:
+            job, downloads, transmission = self.q.get()
+            self.busy = job.infohash
+            try:
+                res = run_job(job, downloads, transmission, self.tr, self.log)
+            except Exception as e:  # noqa: BLE001
+                res = {"ok": False, "errors": [f"{type(e).__name__}: {e}"], "moved": [], "extracted": [],
+                       "deleted": [], "removed": False, "cleaned": False, "note": "", "mode": ""}
+            self.busy = None
+            self.done += 1
+            try:
+                self.on_done(job, res)
+            except Exception as e:  # noqa: BLE001
+                if self.log:
+                    self.log("error", where="post-done", error=f"{type(e).__name__}: {e}")
