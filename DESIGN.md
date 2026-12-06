@@ -53,6 +53,17 @@ run downstream.
 - magnetico (optional feed): one JSON line per torrent on a ZeroMQ PUB
   socket, `{"infoHash","name","files":[{"size","path"}]}`, no info dict.
 
+## Where it is going
+
+The long goal, stated in `AGENTS.md`: a self-contained, agentic magnet
+archaeologist. In order of distance: the most capable rule engine for the
+DHT behind a friendly page, with an advanced mode where a rule is a script
+in an ordinary language over a documented object; judgment downstream
+through hooks; an optional agent of the user's own on local models or a
+supplied key; and, last, a downloader of our own so that Transmission
+becomes one adapter among possible others. The steps below are the near
+part of that road.
+
 ## Planned
 
 1. **Hooks.** Three points where a script of yours is run with JSON on
@@ -73,11 +84,22 @@ run downstream.
    selected together; incomplete sets rejected before download; nested
    archives to a set depth.
 4. An install script and a one-folder pack for a Linux box.
+5. **Advanced rules as scripts.** A rule may be a Python function (or a
+   file of them) over a documented object: the torrent's name, tokens,
+   files with sizes and types, what the store knows about it, and what a
+   hook answered. The form rules compile to the same calls, so both modes
+   share one engine and one test suite.
+6. **The agent.** A hook implementation that talks to a local model
+   (Ollama's API first) or a user-supplied key, with the user's search
+   intent as its brief: judge a find, summarise a night, decide within
+   limits the user set. Off by default; the app never calls a model
+   itself.
 
 ## Later, when wanted
 
-A login for the page, notifications, search over the store, a re-upload
-fingerprint, peer-count rules, a qBittorrent adapter, BitTorrent v2.
+A downloader of our own (so Transmission becomes one adapter), a
+qBittorrent adapter, notifications, search over the store, a re-upload
+fingerprint, peer-count rules, BitTorrent v2.
 
 ## What will bite (function, not security)
 

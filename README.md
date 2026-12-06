@@ -15,15 +15,27 @@ are extracted, and the torrent with its leftovers is removed. A web page
 on the box shows it all and is where the rules and settings are edited.
 
 What it is for: things that no longer have a home. Abandonware, old drive
-dumps, scans and image packs, a film known only by its cover art, the one
-file inside somebody's archive from 2004. Write a rule, let it run, and
-the DHT brings the matches by when it reveals them: sometimes in minutes,
-sometimes in weeks.
+dumps, scans and image packs, the cover art of one known album, a film
+known only by its poster, that one Red Alert map you shared in 2005.
+Write a rule, let it run, and the DHT brings the matches by when it
+reveals them: sometimes in minutes, sometimes in weeks.
 
 What it is not: a judge. magnetifier finds and downloads by the rules you
 give it. Whether a find is the right thing is for you, or for the scripts
-you run on its output (hooks for that are the next feature, see
-`DESIGN.md`). What you search for and download is your responsibility.
+you run on its output. What you search for and download is your
+responsibility.
+
+Where it is going: a self-contained, agentic magnet archaeologist. The
+rule engine should become the most capable one there is for finding and
+taking torrents from the DHT, with a simple mode of forms and an advanced
+mode where a rule is a small script over everything magnetifier knows.
+Hooks let your own scripts judge a find before, during and after the
+download. On top of the hooks, an agent of your own, running on your
+local models (Ollama and the like) or a key you supply, can watch the
+finds or decide about them to whatever degree you allow. And one day a
+downloader of its own, so that not even Transmission is needed. The
+order and the reasoning are in `DESIGN.md`; the rules for working on it
+are in `AGENTS.md`. Contributions are wanted, and `AGENTS.md` says how.
 
 State of the project (version 0.2.1): working, tested with 151 unit tests,
 an end-to-end run against a fake Transmission, the page in a browser, and
@@ -54,6 +66,7 @@ tools/e2e.py            fake feed -> magnetifier -> fake Transmission -> files o
 tools/demo.py           the page with moving fake data:  python tools/demo.py --port 5190
 requirements.txt        pyzmq, only needed for a zmq:// outside feed and the fake firehose
 DESIGN.md               the decisions, what is planned, what will bite
+AGENTS.md               the goal, what must hold, how to check work, how to contribute (for people and their agents)
 ```
 
 ## How it works
