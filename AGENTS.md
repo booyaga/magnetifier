@@ -80,8 +80,11 @@ written down in `DESIGN.md`, not by accident.
 
 ## How to work
 
-- Read `README.md` for what exists and `DESIGN.md` for why, then the module
-  you are touching. The modules are small on purpose: `crawler.py`,
+- Read `README.md` for what exists, `DESIGN.md` for why, and `PLAN.md` for
+  what comes next, in which order, with the designs and the traps for each
+  step. Start the next step from there unless the person you work for says
+  otherwise. Then read the module you are touching. The modules are small
+  on purpose: `crawler.py`,
   `matching.py`, `config.py`, `store.py`, `transmission.py`, `post.py`,
   `magnetifier.py` (engine and commands), `webui.py`, `web/index.html`.
 - Keep the shape: a new capability is a new module or a new section of

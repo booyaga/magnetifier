@@ -34,8 +34,9 @@ download. On top of the hooks, an agent of your own, running on your
 local models (Ollama and the like) or a key you supply, can watch the
 finds or decide about them to whatever degree you allow. And one day a
 downloader of its own, so that not even Transmission is needed. The
-order and the reasoning are in `DESIGN.md`; the rules for working on it
-are in `AGENTS.md`. Contributions are wanted, and `AGENTS.md` says how.
+order and the reasoning are in `DESIGN.md`; the next steps, with their
+designs and traps, in `PLAN.md`; the rules for working on it are in
+`AGENTS.md`. Contributions are wanted, and `AGENTS.md` says how.
 
 State of the project (version 0.2.2): working, tested with 153 unit tests,
 an end-to-end run against a fake Transmission, the page in a browser, real
@@ -67,6 +68,7 @@ tools/e2e.py            fake feed -> magnetifier -> fake Transmission -> files o
 tools/demo.py           the page with moving fake data:  python tools/demo.py --port 5190
 requirements.txt        pyzmq, only needed for a zmq:// outside feed and the fake firehose
 DESIGN.md               the decisions, what is planned, what will bite
+PLAN.md                 the next steps in order, each with its design, acceptance test and traps
 AGENTS.md               the goal, what must hold, how to check work, how to contribute (for people and their agents)
 ```
 

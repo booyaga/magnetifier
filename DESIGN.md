@@ -66,6 +66,9 @@ part of that road.
 
 ## Planned
 
+The order, the designs to start from and the traps of each step are in
+`PLAN.md`; this list is the summary.
+
 1. **Hooks.** Three points where a script of yours is run with JSON on
    stdin and answers with its exit code, one attempt, with a timeout:
    *before download* (the torrent's name, file list and rule: allow or

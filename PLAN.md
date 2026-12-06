@@ -1,0 +1,490 @@
+# PLAN.md: the road from 0.2.2
+
+Written on 6 December 2026 at version 0.2.2, after the first run against a
+real Transmission. It is the ordered plan for the next steps, with enough
+design to start each one and the traps that are easy to miss. `AGENTS.md`
+holds the goal and the rules; `DESIGN.md` the reasoning behind what exists;
+`README.md` what exists. When a step is done, move its summary into
+`DESIGN.md` and `README.md` and shorten it here. Dates are when things were
+decided, not deadlines.
+
+## How to use this plan
+
+- One step per branch and pull request, in the order below unless a reason
+  is written down here. A step ends with: unit tests, `tools/e2e.py` green,
+  README ("What was and was not tested", the test counts in two places, the
+  state line) and DESIGN updated, `__version__` bumped.
+- Decide small things yourself. Write a change of direction into this file
+  first, with a line on why.
+- Section 0 is the reason this file exists. Read the part that belongs to
+  what you touch before touching it.
+
+## 0. Traps that outlast any single step
+
+### Concurrency
+
+- `Engine.lock` protects the store and the watch list. Nothing that waits on
+  the network, a subprocess or a file may run while holding it: the crawler
+  thread feeds the engine through `handle`, the page answers under the lock,
+  and a one-minute hook under the lock freezes everything. The pattern in
+  use: do the slow thing outside the lock, take the lock again, re-check the
+  state before acting (`push_stored` and `metainfo_for` do this). Hooks run
+  on a worker thread like `PostWorker`.
+- The store has one writer, the engine thread, and commits in batches
+  (`maybe_commit`). Keep it so; never write from a second connection.
+
+### Exactly once
+
+- A torrent is taken once: `tried` plus a decision. Every new outcome (a
+  hook's no, a probe's no) lands in a decision that keeps `tried` set, or
+  the next rule takes the torrent again.
+- Think about the crash between two steps. After a restart `resume()` puts a
+  `done` torrent back with `posted = False`, so the moves run again: a move
+  whose source is gone and whose target exists is a success, not an error,
+  and so is a remove from Transmission that answers "not found".
+- Nothing retries forever: one attempt per method, a timeout, a note, a
+  terminal decision. The reset button is the only way back.
+
+### Untrusted strings
+
+- Torrent names and file names come from strangers. They reach subprocesses
+  as JSON on stdin or as list arguments, never through a shell
+  (`shell=False`, no command strings). The page escapes them already. Paths
+  built from them are sanitized first (Windows: `<>:"/\|?*`, trailing dots
+  and spaces, reserved names such as `CON`; both systems: `..`, absolute
+  paths, length).
+
+### Extraction
+
+- Archives are hostile input. Reject entries with `..` or absolute paths,
+  drop symlinks, and use `tarfile`'s data filter where Python has it (3.12,
+  and 3.11.4 as an option). With 7z or unrar, extract into an empty folder
+  inside staging and check afterwards that nothing landed outside it. Check
+  free space first (twice the compressed size at least; `7z l` knows the
+  real size). One attempt, a timeout, a note.
+- Only paths inside the staging folder are ever deleted. The extraction
+  folder lives inside staging for that reason.
+
+### Paths and files
+
+- Windows keeps files open for a moment after `torrent-stop`; a move can
+  fail with `PermissionError`. Retry a few times over two seconds, then give
+  up with a note.
+- A move across filesystems is a copy and a delete (`shutil.move`). Check
+  the destination's free space first; a half-copied file on a full disk is
+  the worst outcome.
+- Linux paths are case-sensitive and `/` is the only separator; Windows
+  limits a path to 260 characters unless prefixed with `\\?\`. Keep
+  destination names short and build paths with `pathlib`.
+
+### Transmission facts (4.x; verified on 4.1.4)
+
+- Torrent ids are per session: after a restart the same torrent can carry
+  another id. `tick` matches by infohash and re-keys (`renumbered`). Every
+  new RPC call is hash-based or uses the id after that remap.
+- Status codes: 0 stopped, 1 check pending, 2 checking, 3 download pending
+  (Transmission's own queue), 4 downloading, 5 seed pending, 6 seeding. Time
+  spent in 1, 2 or 3 is not a stall.
+- Transmission has its own download queue (`download-queue-enabled`, five
+  by default). If `max_active` exceeds it, the rest sit in status 3 until the
+  stall timer kills them. The installer should turn that queue off:
+  magnetifier is the queue.
+- `files-unwanted` after a magnet's metadata arrives leaves a window of a
+  second where unwanted pieces download; metainfo adds select before the
+  start. Probe-first relies on this selection.
+- With `rename-partial-files`, unfinished files carry a `.part` suffix.
+  Partial pieces of deselected files exist on disk; `torrent-remove` with
+  data removes them.
+- A torrent whose wanted files are complete counts as complete:
+  `percentDone` 1.0, status 6, `isFinished` with ratio limits. Probe-first
+  must check its own phase before trusting that.
+- `labels` need Transmission 4. `session-close` does not quit the Windows
+  GUI client; closing its window does.
+- Two settings matter, found the hard way: a fixed peer port and
+  `bind-address-ipv6` written out as `::` (README, "Transmission").
+
+### Network facts
+
+- A machine can have a global IPv6 address and no IPv6 connectivity.
+  Everything that resolves AAAA records and does not fall back hangs.
+  `check` should say so (section 1).
+- The DHT is IPv4 in practice; a box with IPv6 only sees very little.
+- A home router's NAT table fills under a crawler; keep `max_rps` modest
+  there. Incoming connections need a forwarded port and a firewall rule;
+  nothing in magnetifier needs them.
+
+### Configuration discipline
+
+- `rules.toml` is the single source of truth and the loader refuses unknown
+  keys. A new key goes into the schema and defaults in `config.py`, into
+  `rules.example.toml`, into the README's `rules.toml` section, and into the
+  page's editor if a user should see it. Old files must still load.
+- Secrets (a model key) never go into `rules.toml`. The file names an
+  environment variable; the page masks the value as it does Transmission's
+  password.
+
+### Release discipline
+
+- `__version__`, the README state line, the two test counts in README,
+  "What was and was not tested", DESIGN "Planned", and this file.
+- Say what was and was not tested. A feature that passed only against the
+  fakes is "not tested against a real Transmission" until it was.
+- Nothing personal in the repository: no user names, home paths, search
+  terms (`rules.toml` is ignored) or credentials. Commit as the project
+  account.
+
+## 1. Small fixes first (one pull request, before the features)
+
+Each is an hour or two and fixes something the first real run showed.
+
+1. Transmission's queue. Installer: `download-queue-enabled: false` and
+   `seed-queue-enabled: false`. `_tick_download`: while status is 1, 2 or 3,
+   move `last_change` forward so the stall timer does not run; log once when
+   a torrent waits in Transmission's queue.
+2. `check` as a doctor. Add: whether the machine has a global IPv6 address
+   and whether an IPv6 connection to a known host succeeds within three
+   seconds (warn when there is an address and no connection); Transmission's
+   `peer-port`, `peer-port-random-on-start`, `download-queue-enabled`
+   against `max_active`; free space in staging (`free-space` RPC) and in
+   each destination (`shutil.disk_usage`). Each line says what to do.
+3. Moves on Windows: retry up to three times over two seconds on
+   `PermissionError`.
+4. A `backup` command: `VACUUM INTO` a dated copy next to the store, keep
+   the last few. Document the cron and Task Scheduler lines.
+5. Log size: rotate the `log` file at 50 MB keeping three, or document
+   journald on Linux and leave `log` empty there. Test that rotation keeps
+   the line being written.
+6. Page: per download, what explains a stall: peers connected, web seeds
+   sending, rate, error string (`peersConnected`, `webseedsSendingToUs` join
+   `DOWNLOAD_FIELDS`).
+7. e2e: restart the fake Transmission mid-run with renumbered ids (a
+   `--renumber` option in `tools/fake_transmission.py`), so the hash
+   following is exercised end to end.
+
+## 2. The first run on Linux
+
+Expected to work with small changes: the code is standard library and
+path-agnostic; `install.sh` has been read, not run. Do it on a throwaway VM
+or the eventual box with the recipe in section 11.
+
+Traps
+
+- The packaged `transmission-daemon` runs as its own user
+  (`debian-transmission` on Debian and Ubuntu) and writes files as that
+  user. magnetifier must be able to move and delete them: run it as that
+  user, or put both in one group and set Transmission's `umask` to 2, or
+  run as root (not recommended). Check `ls -l` on a finished download before
+  blaming the code.
+- The daemon rewrites `settings.json` on exit. Edit it while the daemon is
+  stopped, or change live settings with `transmission-remote`.
+- `staging_dir` is the daemon's `download-dir`; `incomplete-dir-enabled`
+  stays off.
+- Tool names: `7z` from the `7zip` package (new) or `p7zip-full` (old),
+  `7zz` from upstream, `unrar` (non-free) or `unrar-free`, whose options
+  differ (`find_tool` must not take `unrar-free` for `unrar`).
+- systemd: `After=transmission-daemon.service`; `Restart=always` with a start
+  limit; `WorkingDirectory` is the folder, so relative paths resolve there.
+  `python3-venv` must be installed for `python3 -m venv`.
+- The example binds the page to all interfaces. On a shared or public box
+  bind `127.0.0.1` and tunnel (section 9).
+- Destinations on another disk mean cross-filesystem moves (section 0).
+
+Done when both test torrents finish end to end on Linux, `install.sh
+--service` starts the unit, README says so, and the Linux-specific changes
+are in a pull request with notes.
+
+## 3. Hooks
+
+Three points where a program of the user's runs with JSON on stdin and
+answers with its exit code. The application never judges content; hooks do.
+This is the base for probe-first, for the agent, and for anyone's scripts.
+
+Configuration
+
+```toml
+[hooks]                      # global; a rule may set the same keys to override
+before_download = []         # argv as a list: ["python", "hooks/ask-ollama.py", "--brief", "Doom 1.666 shareware"]
+after_download = []
+after_move = []
+timeout = 120                # seconds per call, one attempt
+on_error = "ask"             # a crash, timeout or odd exit code means: "ask" | "skip" | "allow"
+dry_run = false              # run and log the verdict, then act as if it said yes
+```
+
+A list, not a string: no quoting rules and no shell on either system.
+Relative paths resolve against the folder of `rules.toml`.
+
+Contract
+
+- Stdin: one JSON object: `hook`; `torrent` (infohash, name, size, `files`
+  as `{index, path, size, type, wanted}`); `rule` (name, label, action);
+  `match` (tokens that matched, wanted indices); `store` (seen_at, times
+  seen); `paths` (after hooks: the staging folder and the files in it;
+  after_move: the final paths); `magnetifier` (version). Add fields, never
+  rename them.
+- Exit code: 0 yes (download, keep, fine), 1 no (skip, or reject with
+  removal), 2 ask (into the queue as `waiting`, with the hook's note).
+  Anything else, a timeout or a crash: `on_error`.
+- Stdout, optional JSON: `{"note": "...", "wanted": [indices]}`. The note is
+  stored and shown; `wanted` narrows the file selection (before_download
+  and the probe). The last lines of stderr are kept in the log on error.
+- Environment: a minimal one plus `MAGNETIFIER_HOOK` and
+  `MAGNETIFIER_CONFIG_DIR`. Working directory: the folder of `rules.toml`.
+
+Engine integration, the subtle part
+
+- `before_download` runs when a rule says download, before the push, and
+  not under the lock. New decision `judging` (in `KEEP_INFO`, so the info
+  dict survives): `handle` records it and hands the torrent to a
+  `HookWorker` (same shape as `PostWorker`: one thread, a queue, results
+  delivered to the engine under the lock). The result then does what the
+  queue's approve does today (the `_promote_waiting` path): push, or
+  `rejected` with note `hook: ...`, or `waiting`. `max_active` is checked at
+  push time as now.
+- `after_download` runs in `post.run_job` after `torrent-stop` and before
+  the moves, on the post thread. 1 means: remove the torrent with its data,
+  decision `rejected`, the hook's note. The probe (section 4) calls the same
+  hook with `probe: true`.
+- `after_move` runs at the end of `run_job` with the final paths; logged
+  only.
+- Resume: a torrent found in `judging` at startup is judged again; one
+  attempt is per run, not per lifetime.
+- Event `hook`: hook name, hash, exit code, duration, note, `acted`,
+  `dry_run`.
+
+Shipped examples in `hooks/`
+
+- `echo.py`: prints what it got to stderr and exits with the code in argv.
+  For tests and for seeing the contract.
+- `ask-ollama.py`: posts the brief and the torrent to a local Ollama
+  (`/api/chat` with `format: "json"`), asks for `{"verdict": "yes|no|unsure",
+  "why": "..."}`, returns 0, 1 or 2 and prints the why as the note. No key;
+  nothing leaves the machine. The model name is an argument.
+
+Tests
+
+- Fake hooks are small Python scripts the test writes into a temporary
+  folder: exit 0, 1, 2, sleep past the timeout, print bad JSON, crash.
+  Assert the decisions and notes, that `tried` stays set, and that the page
+  answers within a second while a slow hook runs (the lock is free).
+- e2e: one hook rejects one fixture and approves the rest; the rejected
+  torrent is removed with its data and marked.
+- Page: a Hooks box in Settings; the note on match and download rows.
+
+Done when a user can write a script that says no to a download and see why
+on the page.
+
+## 4. Probe first
+
+A rule takes the small files first, a hook or the user judges them, and only
+then the big files are selected in the same torrent.
+
+Rule keys: `probe_first = true`; `probe_max_file_size = "8M"` (files at most
+this size form the probe; they pass the blacklist but not `ext_allow`, which
+applies to the final selection); `probe_types = []` (optional narrowing,
+such as `["jpg", "png", "nfo", "txt"]`); `probe_timeout = "30m"`.
+
+Mechanics
+
+- Push as today with `files-unwanted` for everything but the probe. Phase
+  `probing` in `Watched`, decision `probing` in the store (in `KEEP_INFO`).
+- `tick`: the probe is complete when every wanted file has `bytesCompleted
+  == length` in the `files` field (not `percentDone`, which also reads 1.0
+  here). Then run `after_download` with `probe: true` and the probe paths.
+  Exit 0: `files-wanted` for the rule's final selection, `torrent-start`
+  if Transmission stopped it (ratio limits do that), phase `download`. Exit
+  1: remove with data, `rejected`. Exit 2: `waiting`, with the probe files
+  viewable on the page (served read-only from staging through an endpoint
+  limited to the probe paths of waiting torrents; images and text only).
+- No hook configured: the probe goes to the queue for the user. That is the
+  "look at the cover" case.
+- A probe that does not finish within `probe_timeout` is `stalled`.
+
+Traps
+
+- Pieces, not files: a small file shares pieces with its neighbours, so the
+  probe pulls a few extra megabytes of the big files into `.part` files.
+  Expected, not a leak.
+- After the probe completes, Transmission reports the torrent complete
+  (status 6). The done detection in `_tick_download` must not run in phase
+  `probing`.
+- Re-selecting files changes `sizeWhenDone`, `leftUntilDone` and
+  `percentDone` back down; the stall timer starts afresh at the switch.
+- `seed_hours` and `when_done` apply after the real download, not the probe.
+
+Tests: the fake Transmission gets per-file `bytesCompleted` and a way to
+complete only the wanted files. Cases: hook yes, hook no, no hook (queue),
+probe timeout, Transmission stopped the torrent after the probe.
+
+## 5. Archives as containers
+
+Per rule an archive is the goal (kept closed and moved by type, multi-part
+sets together), a container (opened; only the listed types kept and routed;
+the rest deleted), or ignored (never selected). Today's behaviour, extract
+once and keep everything, becomes container mode with `keep_types` empty.
+
+Rule keys: `archives = "goal" | "container" | "ignore"` (default `goal`);
+`keep_types = []` (defaults to `ext_allow`); `archive_depth = 1` (nested
+archives opened to this depth); `on_incomplete_set = "reject" | "take"`.
+
+Mechanics
+
+- Selection: when the first part of a set is wanted, all its parts are
+  wanted whatever their extensions (`.r00`, `.7z.002`, `.z01`);
+  `archive_kind` already knows first parts. Sets with missing parts are
+  rejected before the push when `on_incomplete_set` is `reject`.
+- Container: extract into `<staging>/<torrent>/.magnetifier-extract/<archive>/`,
+  apply the rule's file filter (types, sizes, keywords, blacklist) to what
+  came out, move the kept files by their type routes, delete the extraction
+  folder and the archive (inside staging, so allowed). Repeat for archives
+  among the kept files until `archive_depth`.
+- Goal: no extraction; `route` by the archive's type as for any file.
+
+Traps: "Extraction" in section 0, plus: `7za` cannot read rar; `unrar-free`
+is not `unrar`; a zip with `.z01` sidecars is one set; `.tar.gz` is one
+archive, not a tar inside a gz; extension case; names inside archives that
+are invalid on Windows (sanitize when moving out).
+
+Tests: archives built in the test (zip and tar from Python; 7z and rar only
+when the tools exist, skipped otherwise), hostile entries (`../x`, absolute,
+symlink), multi-part zips, nesting to depth 2, the three modes, incomplete
+sets.
+
+## 6. Page work that goes with sections 3 to 5
+
+- The "why" of every decision in one place: rule, tokens, file filter
+  result, hook verdict and note, probe state. Stored in `note` (text) and
+  `post` (JSON) as today; shown in the match and download detail.
+- A queue row shows the probe files (images inline, text in a box) when it
+  came from a probe.
+- Settings: the hooks box (3), archive mode in the rule editor (5), the
+  probe keys (4).
+- One file, no framework, served by the same process, as today.
+
+## 7. Advanced rules as scripts
+
+A rule may be a Python function over a documented object, for people who
+outgrow the form. Both modes share one engine and one test suite.
+
+Design
+
+- `rules.toml`: `[[rule]] name = "..." script = "rules/doom.py"`. The other
+  keys, where set, still apply as a pre-filter; the script decides the rest.
+- The script defines `def decide(c) -> Decision`. `c` is a `Candidate`:
+  `name`, `tokens`, `size`, `files` (path, size, type, tokens), `infohash`,
+  `seen_at`, `times_seen`, `blocked_by`, `rule` (the rule's own keys), and
+  helpers `c.has(*words)`, `c.files_of(*types)`, `c.total_of(*types)`.
+  `Decision(action="download" | "skip" | "ask" | "log", wanted=None,
+  note="", label=None)`.
+- Scripts run in-process: thousands of candidates an hour make a subprocess
+  each too slow. They are the user's own code, trusted like `rules.toml`.
+  Guard with try/except (an exception is `skip` with the error as the note,
+  logged once per script per reload), measure time, and warn on the page
+  when a script averages over 50 ms.
+- Reload with `rules.toml` (the file watcher exists): import the module
+  fresh; a syntax error shows in the rules error box and the previous
+  version keeps running.
+- Form rules compile to the same `Match`; `matching.evaluate` stays the one
+  engine. The page gets a script editor with the existing Test button, which
+  runs `decide` on the fixtures and on a pasted torrent.
+
+Traps: heavy imports slow every reload; state kept across calls leaks; file
+reads per call starve the crawler. Document "pure, fast, no I/O" and ship
+`rules/example.py`.
+
+## 8. The agent
+
+An optional judge and summariser on the user's own model (Ollama first) or
+a key the user supplies. Built on hooks and the store; the application never
+calls a model unless configured.
+
+Design
+
+- `[agent] provider = "ollama" | "openai-compatible" | "anthropic"`, `url`,
+  `model`, `key_env` (the environment variable holding the key), `brief`
+  per rule (`brief = "the 1993 shareware release of Doom, version 1.666,
+  any packaging"`), `may = ["judge"]` (later `"approve"` within limits and
+  `"summarize"`), `max_approvals_per_day`, `max_gb_per_day`, and `dry_run =
+  true` by default.
+- Judging: a built-in before/after hook sends the brief, the name and the
+  file list, and for probes the small files (text inline, images as base64
+  for a multimodal model), and asks for `{"verdict": "yes|no|unsure",
+  "confidence": 0..1, "why": "..."}` in JSON mode. `unsure`, or confidence
+  under the threshold, means ask. Every answer is stored with its why.
+- Summaries: a `summary` command and a page card: what was found, taken and
+  rejected and why over the last night, from the store, with an optional
+  model paraphrase.
+- Provider code: one module, one function per provider, JSON over `urllib`,
+  no SDKs (the standard-library rule). Read the provider's current
+  documentation for endpoints and model names when implementing; they
+  change, and memory is wrong about them.
+- Privacy: only names, file lists and probe files go to the model; with
+  Ollama nothing leaves the machine. Say so on the page.
+
+Traps: models say yes too easily; the threshold and the daily limits are the
+brakes, and `dry_run` stays the default until the user has watched a few
+nights. Images can be large; downscale them. A local model on a small box can
+take minutes; the hook timeout must allow it, and the queue does not wait on
+it because hooks run on their own thread.
+
+## 9. Before a box on the internet
+
+- The page: bind `127.0.0.1` and reach it over an SSH tunnel, or add a token
+  (`[web] token_env = "MAGNETIFIER_TOKEN"`, a login form that sets an
+  HttpOnly cookie, same-origin checks on writes, a small rate limit on the
+  form). Nothing in the page is safe to expose without one of the two.
+- A dedicated user and a systemd unit with `ProtectSystem=strict`,
+  `ReadWritePaths=` for the folder, staging and destinations,
+  `PrivateTmp=yes`, `NoNewPrivileges=yes`.
+- The provider's acceptable-use policy on BitTorrent and the DHT; some
+  forbid it. Decide before renting.
+- Backups of the store (section 1), logs to journald, a disk-space guard
+  (stop pushing when the staging disk is under a threshold; `check` warns),
+  time synchronised.
+- Bandwidth: `max_rps` for the crawler, Transmission's speed limits,
+  `max_active`.
+
+## 10. Later
+
+- A qBittorrent adapter (its Web API behind the same interface as
+  `transmission.py`: add, get by hash, set wanted, start, stop, remove with
+  data). Cheaper than a downloader of our own and most of the way to "one
+  adapter among others".
+- A downloader of our own: outgoing connections only at first, rarest-first
+  pieces, per-file selection, no seeding, resume from disk; the crawler
+  already speaks the wire for metadata. Large; only when someone wants it.
+- Notifications (a hook can already post anywhere), search over the store,
+  a re-upload fingerprint (same file list, other name), peer-count rules
+  (needs an adapter that reports scrape counts), BitTorrent v2.
+
+## 11. How to verify: the recipes
+
+Unit tests: `python -m unittest discover -s tests` (about 11 s). End to
+end: `python tools/e2e.py` (fake feed, fake Transmission that writes files).
+Page: `python tools/demo.py`.
+
+Real run, with official or freeware torrents only (a Debian or Ubuntu
+netinst, the Doom shareware set on archive.org):
+
+1. A test configuration apart from your own: copy `rules.example.toml` to a
+   scratch folder; set `db`, the `web` port, `transmission.url`,
+   `staging_dir`, `destination` and the routes to scratch folders; enable
+   two rules that match the test torrents with `ask = false`; crawler off.
+2. `python magnetifier.py -c <scratch>/rules.toml inject <file.torrent>
+   --push` for each torrent.
+3. `python magnetifier.py -c <scratch>/rules.toml run --no-crawler --web
+   127.0.0.1:5193 --exit-after 2400`; watch the page and the log.
+4. Done when both are `finished`, the files are in the destination folders,
+   Transmission's list is empty and the staging folder is empty. Delete the
+   downloads afterwards.
+
+Report what was and was not tested, with the Transmission version and the
+operating system, in README.
+
+## 12. Upstream
+
+Two findings about Transmission 4.1.4 deserve an issue each in its tracker,
+with the evidence in README "Transmission": the GUI's DHT socket off the
+peer port with a random port, and `bind-address-ipv6` left unset binding
+web requests to a global IPv6 address without fallback. The maintainer
+decides whether and when.
