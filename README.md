@@ -117,9 +117,40 @@ AGENTS.md               the goal, what must hold, how to check work, how to cont
    deleted from the staging folder. Downloads with no progress for
    `stall_hours` are removed too.
 
-## Setting it up on a Linux box
+## Setting it up
 
-(An install script is planned; this is what it will do.)
+Two installers do the same job on both systems: a venv, your `rules.toml`
+(copied from the example), a check of what the machine has, and the
+commands to run next. Both are safe to run again.
+
+Linux (Python 3.11+, `git`; Transmission and the archive tools from your
+package manager):
+
+```
+sudo apt install transmission-daemon p7zip-full unrar     # Debian/Ubuntu
+git clone https://github.com/booyaga/magnetifier.git && cd magnetifier
+./install.sh                   # add --service for a systemd unit that starts it at boot
+```
+
+Windows (Python 3.11+ from python.org with the `py` launcher; the official
+Transmission build from transmissionbt.com):
+
+```
+git clone https://github.com/booyaga/magnetifier.git ; cd magnetifier
+powershell -ExecutionPolicy Bypass -File install.ps1 -Transmission
+transmission\start-transmission.cmd
+.venv\Scripts\python.exe magnetifier.py run
+```
+
+`-Transmission` sets up the installed Transmission for magnetifier without
+touching its normal settings: its own configuration folder under
+`transmission\` with RPC on 127.0.0.1:9091 and downloads under
+`transmission\downloads`, a starter that runs it minimized with that
+configuration, and `staging_dir` in `rules.toml` pointed at that download
+folder. (The Windows build ships only the GUI client, which has the same
+RPC server built in.)
+
+By hand, the same steps are:
 
 1. Transmission with RPC on (`transmission-daemon`, usually
    `http://127.0.0.1:9091/transmission/rpc`). Put user/password in
@@ -134,7 +165,6 @@ AGENTS.md               the goal, what must hold, how to check work, how to cont
 3. Python 3.11 or newer. Only a `zmq://` outside feed needs a package:
 
    ```
-   git clone https://github.com/booyaga/magnetifier.git && cd magnetifier
    python3 -m venv .venv && . .venv/bin/activate
    pip install -r requirements.txt        # pyzmq; skip it if no zmq feed is used
    python magnetifier.py check            # creates rules.toml from the example, validates it, tries Transmission
@@ -145,22 +175,12 @@ AGENTS.md               the goal, what must hold, how to check work, how to cont
    The crawler needs outgoing UDP and TCP. A fixed `port` under
    `[crawler]`, forwarded on the router, also brings in announces, but it
    is not needed. Keep `max_rps` low behind a home router (a crawler fills
-   its NAT table). Then open `http://<box>:5190/`. As a service:
-
-   ```
-   [Unit]
-   Description=magnetifier
-   After=network.target transmission-daemon.service
-   [Service]
-   WorkingDirectory=/opt/magnetifier
-   ExecStart=/opt/magnetifier/.venv/bin/python magnetifier.py run
-   Restart=always
-   [Install]
-   WantedBy=multi-user.target
-   ```
+   its NAT table). Then open `http://<box>:5190/`. `install.sh --service`
+   writes the systemd unit; by hand it is `WorkingDirectory` = the folder,
+   `ExecStart` = `.venv/bin/python magnetifier.py run`, `Restart=always`.
 
 On Windows, the first `run` may bring up a Windows Firewall prompt for
-Python because the crawler opens a UDP socket.
+Python because the crawler opens a UDP socket, and one for Transmission.
 
 ## The page
 
