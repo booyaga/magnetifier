@@ -12,6 +12,7 @@ in the queue and is approved through the API.
     python tools/e2e.py
 """
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -75,6 +76,11 @@ def wait_for(url, tries=60):
 
 
 def main() -> int:
+    # A Windows console may be cp1252, and the fixture names are not: UTF-8 here
+    # and in everything started from here (the fakes, the engine, the hook).
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8", errors="replace")
+    os.environ["PYTHONIOENCODING"] = "utf-8"
     try:
         import zmq  # noqa: F401
     except ImportError:

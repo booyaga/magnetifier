@@ -248,6 +248,8 @@ def main() -> int:
     ap.add_argument("--download-seconds", type=float, default=40.0)
     ap.add_argument("--staging", help="write the files here when a download completes")
     args = ap.parse_args()
+    for stream in (sys.stdout, sys.stderr):          # torrent names on a cp1252 console
+        stream.reconfigure(encoding="utf-8", errors="replace")
     STATE["metadata_delay"] = args.metadata_delay
     STATE["download_seconds"] = args.download_seconds
     if args.staging:
