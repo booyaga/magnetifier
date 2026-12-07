@@ -29,23 +29,26 @@ Where it is going: a self-contained, agentic magnet archaeologist. The
 rule engine should become the most capable one there is for finding and
 taking torrents from the DHT, with a simple mode of forms and an advanced
 mode where a rule is a small script over everything magnetifier knows.
-Hooks let your own scripts judge a find before, during and after the
-download. On top of the hooks, an agent of your own, running on your
-local models (Ollama and the like) or a key you supply, can watch the
-finds or decide about them to whatever degree you allow. And one day a
-downloader of its own, so that not even Transmission is needed. The
+Hooks already let your own programs judge a find before and after the
+download, and one that ships asks a model of yours whether a find is what
+a rule is looking for. On top of the hooks, an agent of your own, running
+on your local models (Ollama and the like) or a key you supply, can watch
+the finds or decide about them to whatever degree you allow. And one day
+a downloader of its own, so that not even Transmission is needed. The
 order and the reasoning are in `DESIGN.md`; the next steps, with their
 designs and traps, in `PLAN.md`; the rules for working on it are in
 `AGENTS.md`. Contributions are wanted, and `AGENTS.md` says how.
 
-State of the project (version 0.2.2): working, tested with 153 unit tests,
-an end-to-end run against a fake Transmission, the page in a browser, real
-crawls of the DHT (a night of crawling on a home line fetched about ten
-thousand torrents with their file lists; a quarter were blocked by the
-shipped blacklist), and a first run against a real Transmission (4.1.4 on
-Windows: two official torrents went from the rules through Transmission
-into their destination folders). It has not yet lived on a Linux box; that
-is next. Python 3.11 or newer, standard library only. MIT license.
+State of the project (version 0.3.0): working, tested with 203 unit tests
+and an end-to-end run against a fake Transmission (in which a real hook
+process turns one download down), both run on Linux and Windows for every
+push, the page in a browser, real crawls of the DHT (a night of crawling
+on a home line fetched about ten thousand torrents with their file lists;
+a quarter were blocked by the shipped blacklist), and a first run against
+a real Transmission (4.1.4 on Windows: two official torrents went from the
+rules through Transmission into their destination folders). It has not
+yet run on a Linux box against a real Transmission; that is next. Python
+3.11 or newer, standard library only. MIT license.
 
 ## Layout
 
@@ -54,19 +57,25 @@ magnetifier.py          the engine and the commands (Python 3.11+, standard libr
 crawler.py              the DHT crawler and metadata fetcher (also runs alone: python crawler.py --minutes 2)
 matching.py             keywords, blacklist, file filters, rule evaluation
 config.py               rules.toml: settings sections, the shipped blacklist, rule defaults
-store.py                SQLite: every torrent seen, its decision, the tried flag
+store.py                SQLite: every torrent seen, its decision, the tried flag, your labels
 transmission.py         Transmission RPC (urllib, no dependency)
 post.py                 after a download: move by type, extract once, clean up
+hookrun.py              hooks: your own programs, run with JSON on stdin; the exit code is the verdict
+probe.py                what fetching only the small files of a torrent costs, piece by piece
 webui.py                the page's JSON API, served by `run`
 web/index.html          the page (one file, no build step)
+hooks/echo.py           the smallest hook: answers as it is told (for trying the contract)
+hooks/ask-model.py      a hook that asks a model of yours; its settings: hooks/ask-model.example.toml
+install.sh, install.ps1 the installers for Linux and Windows (see "Setting it up")
 rules.example.toml      the example settings and rules; copied to rules.toml on the first run (rules.toml is yours and not in Git)
 fixtures/sample.jsonl   eleven made-up torrents (fake hashes) for the tests and the fakes
-tests/                  unit tests:  python -m unittest discover -s tests   (153 tests, ~11 s)
+tests/                  unit tests:  python -m unittest discover -s tests   (203 tests, ~30 s)
 tools/fake_transmission.py  a stand-in for Transmission's RPC that "downloads" to a folder
 tools/fake_firehose.py  publishes a JSON-lines file over ZeroMQ, like magnetico would
 tools/e2e.py            fake feed -> magnetifier -> fake Transmission -> files on disk, checks everything
 tools/demo.py           the page with moving fake data:  python tools/demo.py --port 5190
-requirements.txt        pyzmq, only needed for a zmq:// outside feed and the fake firehose
+.github/workflows/ci.yml  the unit tests, the e2e and both installers on Linux and Windows, for every push
+requirements.txt        pyzmq, only needed for a zmq:// outside feed and the fake firehose (so for the e2e)
 DESIGN.md               the decisions, what is planned, what will bite
 PLAN.md                 the next steps in order, each with its design, acceptance test and traps
 AGENTS.md               the goal, what must hold, how to check work, how to contribute (for people and their agents)
@@ -102,7 +111,8 @@ AGENTS.md               the goal, what must hold, how to check work, how to cont
    says which keywords must or must not appear (in the name, the file
    list or both), which file types to take or skip, how big files and the
    torrent may be, and what to do: download, download after your OK on
-   the page (`ask`), or only log.
+   the page (`ask`), or only log. If a `before_download` hook is set, the
+   match waits as `judging` until your program has answered ("Hooks").
 5. **Transmission.** A match with metadata on file is added paused with
    the unwanted files deselected, then started. A match from an outside
    feed without metadata is added as a magnet; its file list is filtered
@@ -110,9 +120,10 @@ AGENTS.md               the goal, what must hold, how to check work, how to cont
    to pass the rule the torrent is removed again (`rejected`). `max_active`
    limits downloads at once; the rest wait in order.
 6. **Done.** When Transmission reports a download complete (or, with
-   `when_done = "seed"`, finished seeding), the files are moved: each by
-   its type to its route or the destination, or the whole torrent folder
-   as it is. Archives are extracted (one try per method, with a timeout;
+   `when_done = "seed"`, finished seeding), an `after_download` hook may
+   still turn it down, which removes it with its data. Otherwise the files
+   are moved: each by its type to its route or the destination, or the
+   whole torrent folder as it is. Archives are extracted (one try per method, with a timeout;
    never retried, so nothing gets stuck on a corrupt file), and deleted
    with all their parts when the extraction worked. Then the torrent is
    removed from Transmission with its data, and the torrent's folder with
@@ -165,7 +176,8 @@ By hand, the same steps are:
 2. Tools for archives: `apt install p7zip-full unrar` (zip and tar work
    without them; rar needs unrar or 7z; 7z needs 7z). The Settings tab says
    which it found.
-3. Python 3.11 or newer. Only a `zmq://` outside feed needs a package:
+3. Python 3.11 or newer. Only a `zmq://` outside feed (and `tools/e2e.py`,
+   whose fake feed speaks ZeroMQ) needs a package:
 
    ```
    python3 -m venv .venv && . .venv/bin/activate
@@ -214,10 +226,19 @@ downloading works either way.
 ## The page
 
 Served by `run` on `web` from `rules.toml` (default `0.0.0.0:5190`; `""` or
-`--no-web` turns it off). No login: it is for a box on your own network.
+`--no-web` turns it off). No login: it is for a box on your own network
+(on a box that others can reach, bind `127.0.0.1` and use an SSH tunnel).
+What it guards against instead is other web sites in your own browser: a
+POST must carry the header `X-Magnetifier: 1`, which the page sends and
+another site's page cannot (a script sends it with `curl -H
+"X-Magnetifier: 1"`); a POST from another origin is refused; the host name
+the browser asked for must be an IP address, `localhost`, this machine's
+own name (also with `.local`) or a name in `web_hosts` (`["*"]` allows
+any), which stops DNS rebinding; and the page cannot be shown in a frame.
+
 The strip at the top shows the crawl rate, how much is stored and blocked,
-matches, downloads, how many wait for your OK, whether Transmission
-answers, the rules that are on and the size of the blacklist.
+matches, downloads, how many wait for your OK or for a hook, whether
+Transmission answers, the rules that are on and the size of the blacklist.
 
 - **Overview**: what is downloading (progress, speed, status); what waits
   for a free slot; what waits for your OK (rules with "ask me first":
@@ -230,7 +251,8 @@ answers, the rules that are on and the size of the blacklist.
   regexes, per-file limits, label and where the files go are under "More
   options". "Test against what has been seen" runs the form's rule over
   the stored history and lists what it would take, marking what was
-  already tried. "Apply rules to seen torrents" previews how many untried
+  already tried, and, where you have labelled torrents, how the rule fares
+  against your labels. "Apply rules to seen torrents" previews how many untried
   torrents the current rules would take and asks before taking them.
   Every save rewrites `rules.toml`.
 - **Live feed**: the last torrents the crawler fetched, newest first, with
@@ -238,10 +260,11 @@ answers, the rules that are on and the size of the blacklist.
   only as "blocked by the global blacklist"). Any row can be downloaded
   with all files.
 - **Matches**: every decision taken, filterable by decision; a name opens
-  the file list with what was wanted and the magnet link.
+  the file list with what was wanted, the magnet link, and buttons that
+  label the torrent relevant or irrelevant to its rule.
 - **Settings**: every setting of `rules.toml`, in collapsed sections:
   Downloads (timers, limits, destination, routes by file type, moving,
-  extraction, collisions), Transmission, Crawler, Global blacklist,
+  extraction, collisions), Transmission, Hooks, Crawler, Global blacklist,
   General, and Maintenance: "Reset the tried flags" (with the warning that
   re-downloads will follow, and the choice to apply the rules at once),
   "Apply rules to seen torrents", and dropping untried torrents older
@@ -263,19 +286,29 @@ good rules stay in force.
 | `apply [--push]` | applies all rules to the untried history; counts only, unless `--push` |
 | `reset [--apply]` | clears the tried flags: everything not in Transmission may be taken again (`--apply`: and is, at once) |
 | `stats` | counts by decision from the store |
+| `find [words …] [--files] [--rule R] [--decision D] [--label relevant\|irrelevant\|any] [--label-rule R] [--type jpg,png] [--min-size S] [--max-size S] [--days N] [--limit N]` | searches the store: one JSON line per torrent, newest first, with its magnet link; every word must be in the name (`--files`: or in a file path); blocked torrents never come out; exits 1 when nothing is found |
+| `label HASH relevant\|irrelevant\|clear [--rule R] [--note TEXT]` | marks a stored torrent relevant or irrelevant to a rule (by default the rule that took it) |
+| `score [RULE]` | how each rule fares against your labels: relevant torrents taken and missed (with the reason), irrelevant ones taken, precision and recall |
+| `hook HOOK <magnet \| infohash \| file.torrent \| JSON line> [--rule R] [--payload]` | runs the configured hook on one torrent and prints its verdict; nothing is stored or sent; exits like the hook (0, 10, 20; 3 on an error). `--payload` only prints what the hook would get |
+| `probe-plan <infohash \| magnet \| file.torrent> [--max-file-size 8M] [--type nfo,jpg] [--budget 64M]` | what fetching only the small files of a torrent costs, piece by piece ("Probe plan") |
 
 Global options: `-c FILE` (another `rules.toml`), `--db FILE` (another
 store). Every event is one JSON line on stdout (and in `log` if set):
 `start`, `crawler-start`, `crawler-stop`, `blocked`, `match`, `added`,
 `selected`, `dup`, `rejected`, `metadata-timeout`, `gone`, `renumbered`, `done`,
-`stalled`, `post-start`, `post`, `post-done`, `refetch`, `pruned`, `rules-saved`,
-`rules-reloaded`, `settings-saved`, `history-applied`, `tried-reset`,
-`error`; `seen` for every torrent with `--log-all`. A status line goes to
-stderr every minute.
+`stalled`, `post-start`, `post`, `post-done`, `refetch`, `hook`, `labelled`,
+`pruned`, `rules-saved`, `rules-reloaded`, `settings-saved`,
+`history-applied`, `tried-reset`, `error`; `seen` for every torrent with
+`--log-all`. A status line goes to stderr every minute.
+
+Every capability is a command first, with JSON out where a script would
+read it; the page and the hooks build on the same functions. A script or
+an agent of yours should use these commands rather than open the SQLite
+file or talk to Transmission itself.
 
 ## rules.toml
 
-One file, six sections, edited by the page (its comments do not survive a
+One file, seven sections, edited by the page (its comments do not survive a
 save, except the header). It is created from `rules.example.toml` on the
 first run and is yours from then on (Git ignores it). Paths are relative
 to the file. Every key has a
@@ -284,8 +317,10 @@ refused, so a typo cannot be silently ignored. The page shows a help text
 for every setting; the defaults with one-line explanations are at the top
 of `config.py`.
 
-- `[magnetifier]`: `db`, `web`, `log`, `log_all`, `commit_every`,
-  `history_days` (drop untried torrents older than this; 0 = keep).
+- `[magnetifier]`: `db`, `web`, `web_hosts` (host names besides this
+  machine's own under which the page may be reached), `log`, `log_all`,
+  `commit_every`, `history_days` (drop untried torrents older than this;
+  0, the default, keeps everything).
 - `[crawler]`: `enabled`, `port`, `max_rps`, `fetch_concurrency`,
   `fetch_timeout`, `fetch_peers`, `fetch_attempts`, `fetch_retry_hours`,
   `max_fetch_queue`, `bootstrap`, `source` (an outside feed).
@@ -297,6 +332,9 @@ of `config.py`.
   (`[{types = ["iso", "img"], dir = "/data/iso"}]`), `keep_structure`,
   `extract`, `extract_into_folder`, `extract_timeout`, `delete_archives`,
   `on_collision` (`rename` | `skip` | `overwrite`).
+- `[hooks]`: `before_download`, `after_download`, `after_move` (each a
+  command as a list, `[]` = none), `timeout`, `on_error` (`ask` | `skip`
+  | `allow`), `dry_run`, `pass_env` ("Hooks").
 - `[blacklist]`: `enabled`, `scope` (`name` | `files` | `both`), `words`,
   `substrings`, `regex`.
 - `[defaults]`: any rule key except `name`; applies to every rule that
@@ -311,7 +349,8 @@ Keys: `name`, `enabled`, `action` (`download` | `log`), `ask`,
 `regex_exclude`, `scope`, `ext_allow`, `ext_deny`, `min_allowed_share`,
 `size_min`, `size_max`, `file_size_min`, `file_size_max`, `max_files`,
 `files_need_keywords`, `files_use_blacklist`, `label`, `destination`,
-`move`, `keep_structure`, `extract`, `routes`.
+`move`, `keep_structure`, `extract`, `routes`, `before_download`,
+`after_download`, `after_move`.
 
 Keywords match whole words after NFKC + casefold, so `ubuntu` matches
 `Ubuntu-24.04` but not `ubuntu2`; `"blade runner"` is a phrase;
@@ -334,7 +373,10 @@ rejecting the whole torrent. Sizes are written as `"500 MB"`, `"8 GB"`,
 
 Where the files go: `destination`, `routes`, `move`, `keep_structure` and
 `extract` on a rule override the `[downloads]` setting for that rule's
-torrents. `label` is set on the torrent in Transmission.
+torrents. `label` is set on the torrent in Transmission. A rule's own
+`before_download`, `after_download` or `after_move` replaces the hook in
+`[hooks]` for its torrents, and `[]` switches that hook off for them; these
+are set in `rules.toml`, and the page keeps them when it saves the rule.
 
 Four example rules ship: Linux ISOs, Doom shareware, photo packs (with
 "ask me first" off; the demo and the end-to-end test switch it on), and a
@@ -344,11 +386,13 @@ every rule; the Doom rule sets `ext_deny = []` to take its `.exe`.
 ## Downloads, from match to finished
 
 Decisions a torrent can carry: `none` (seen, matched nothing), `blocked`,
-`log`, `dry`, `queued` (waits for your OK), `waiting` (for a free slot),
-`pending` (in Transmission, waiting for metadata), `download`, `done`
-(complete, being post-processed), `finished`, `post-failed`, `stalled`,
-`dup` (Transmission already had it), `rejected`, `nometa`, `gone` (removed
-from Transmission by hand), `error`, `dismissed`. `none`, `log`, `dry` and
+`log`, `dry`, `judging` (a `before_download` hook is deciding), `queued`
+(waits for your OK), `waiting` (for a free slot), `pending` (in
+Transmission, waiting for metadata), `download`, `done` (complete, being
+post-processed), `finished`, `post-failed`, `stalled`, `dup` (Transmission
+already had it), `rejected` (by the rule's file filter once the metadata
+came, or by a hook), `nometa`, `gone` (removed from Transmission by hand),
+`error`, `dismissed`. `none`, `log`, `dry` and
 `blocked` count as untried; everything else is tried and is skipped by
 later rules, "Apply rules to seen torrents" and `rerun`, until the flags
 are reset.
@@ -374,16 +418,126 @@ a successful move the torrent is removed from Transmission with
 `delete-local-data` and the torrent's own folder under the staging folder
 is removed; magnetifier never deletes outside that folder.
 
+## Hooks
+
+Your own programs, run at three points with one JSON object on stdin.
+magnetifier judges nothing itself; hooks do.
+
+- `before_download`: a rule wants a torrent and nothing has been sent yet.
+  The torrent waits as `judging` meanwhile.
+- `after_download`: the wanted files are complete and not yet moved.
+- `after_move`: the files are where they belong; the answer is logged only.
+
+The answer is the exit code: **0** yes (download it, keep it), **10** no
+(skip it; after a download: remove it with its data, decision `rejected`),
+**20** ask (before a download: into the queue on the page with the hook's
+note; after a download: keep the files, with the note). Anything else, a
+timeout, or a program that does not start is an error, and `on_error`
+decides: `ask`, `skip` (as no) or `allow` (as yes). The codes are 10 and
+20 rather than 1 and 2 because a crashing Python script exits with 1 and a
+usage error with 2, and neither may read as a verdict.
+
+A hook may print one JSON object on stdout (all of stdout, or its last
+line): `{"note": "...", "wanted": [file indices]}`. The note is stored and
+shown on the page; `wanted` narrows the files a `before_download` yes
+takes.
+
+```toml
+[hooks]
+before_download = ["python", "hooks/ask-model.py"]   # a list: no shell, no quoting rules
+after_download = []
+after_move = []
+timeout = 120          # seconds; then it is stopped with everything it started
+on_error = "ask"       # ask | skip | allow
+dry_run = false        # true: run it and log the verdict, then act as if it said yes
+pass_env = []          # environment variables a hook may see, e.g. ["OPENAI_API_KEY"]
+```
+
+`python` and `python3` mean the Python that runs magnetifier, so one
+`rules.toml` works on Linux and Windows; a relative path is taken from the
+folder of `rules.toml`, which is also the hook's working directory. A hook
+sees a small environment (`PATH`, `HOME`, `TEMP` and the like, plus
+`MAGNETIFIER_HOOK` and `MAGNETIFIER_CONFIG_DIR`) and nothing else unless
+`pass_env` names it. Hooks run one at a time on their own thread; the
+engine and the page do not wait for them. A torrent still `judging` when
+magnetifier stops is judged again at the next start. `run --dry-run` runs
+no hooks.
+
+What a hook gets (fields are only ever added, never renamed):
+
+```json
+{"hook": "before_download", "magnetifier": {"version": "0.3.0"},
+ "torrent": {"infohash": "…", "name": "…", "size": 1234, "files_known": true,
+             "files": [{"index": 0, "path": "…", "size": 1234, "type": "iso", "wanted": true}]},
+ "rule": {"name": "linux-iso", "label": "", "action": "download"},
+ "match": {"wanted": [0]},
+ "store": {"seen_at": 1765000000, "decision": "judging"}}
+```
+
+After a download there is also `paths`: `staging` and `files` for
+`after_download`, `moved` and `extracted` for `after_move`. Padding files
+are left out of `files`; the indices are positions in the torrent's file
+list. `python magnetifier.py hook before_download <magnet | infohash |
+file.torrent> --payload` prints the object for any torrent; without
+`--payload` the hook runs and its verdict is printed, and nothing is
+stored or sent. Every run is logged as event `hook`, with the verdict, the
+exit code, the time it took and the note.
+
+Two hooks ship in `hooks/`:
+
+- `echo.py yes|no|ask [note]`: answers as it is told and prints what it
+  got to stderr. For trying the contract.
+- `ask-model.py`: asks a language model whether the torrent is what the
+  rule is looking for. Its settings are in a file of its own: copy
+  `hooks/ask-model.example.toml` to `hooks/ask-model.toml` (Git ignores
+  it), set `model`, and write a brief per rule in plain words. It speaks
+  Ollama's API and the OpenAI chat API (llama.cpp, LM Studio, vLLM, or a
+  hosted service with a key in the variable that `key_env` names, passed
+  on with `pass_env`). The model gets the brief, the torrent's name and its
+  file list, nothing else; with a model on your own machine nothing
+  leaves it. `unsure`, or an answer less sure than `min_confidence`,
+  becomes ask; an unreachable model is an error (`on_error`). A model can
+  only turn down what a rule took, never add to it.
+
+## Labels, find and score
+
+`label` marks a stored torrent relevant or irrelevant to a rule, from the
+command line or with the buttons on a torrent's detail on the page.
+`score` then says how each rule fares: which relevant torrents it took and
+which it missed (with the reason it missed them), and which irrelevant
+ones it took. The rule test on the page shows the same for the rule being
+edited. Labels are how a change to a rule, or a hook, is measured rather
+than guessed. They live in their own table, and a labelled torrent is
+never pruned. `find` searches the store and prints each torrent as one
+JSON line with its magnet link, for scripts and for looking around.
+
+## Probe plan
+
+BitTorrent moves pieces, not files. A file costs every piece it touches,
+so a small file that shares a piece with a big neighbour pulls part of
+that neighbour along. `probe-plan` shows what fetching only the small
+files of a torrent would cost: per file the pieces and the bytes of other
+files that come with them, and in all the pieces, the download and its
+share of the torrent. `--budget` keeps the cheapest files until the budget
+is spent. On two archive.org torrents, 64 KB of small files cost 1 MB of
+download. Torrents made with BEP 47 padding files start each file on a
+piece boundary, so there a small file costs only its own pieces. It reads
+a `.torrent` file or the info dict the store keeps for torrents a rule
+took; nothing is fetched. The probe-first download that will use it comes
+next (`PLAN.md`, section 4).
+
 ## The store
 
 `magnetifier.sqlite3` (WAL mode) keeps every torrent seen: hash, name, file
 list, size, when, the decision, the rule, the Transmission id, the
-post-processing result, and the tried flag. It is the duplicate filter and
-the memory for "Test against what has been seen" and "Apply rules to seen
-torrents". It grows with the crawl (about 5 KB per torrent, some 5 MB a
-night on a home line); `history_days` drops untried torrents after a
-while, and Maintenance on the page does the same on demand. "Reset the
-tried flags" makes every
+post-processing result, and the tried flag; and your labels. It is the
+duplicate filter and the memory for "Test against what has been seen",
+"Apply rules to seen torrents", `find` and `score`. It grows with the
+crawl: about 5 KB per torrent, so some 40 to 50 MB for a night on a home
+line. By default nothing is ever dropped. `history_days` drops untried
+torrents older than that many days (never tried or labelled ones), and
+Maintenance on the page does the same on demand. "Reset the tried flags"
+makes every
 torrent that is not in Transmission untried again, including torrents
 that were downloaded and moved: the rules then take them again, which
 means re-downloads. That is what the warning on the page says.
@@ -400,10 +554,16 @@ python magnetifier.py inject ubuntu-24.04.1-desktop-amd64.iso.torrent --push
 
 or paste its magnet into the page's "Try a magnet" box. For the DHT path,
 let `run --dry-run` go for a while and watch the feed and the Matches tab.
+To see what a hook would say about the same torrent before anything is
+sent:
+
+```
+python magnetifier.py hook before_download ubuntu-24.04.1-desktop-amd64.iso.torrent
+```
 
 ## What was and was not tested
 
-- Unit tests (153, `tests/`): tokenizer and keywords, the blacklist, file
+- Unit tests (203, `tests/`): tokenizer and keywords, the blacklist, file
   filters and rule evaluation; bencode, magnet and `.torrent` parsing;
   `rules.toml` read/write/reload and refusals; the store and its
   migration; post-processing with real files in temporary folders (moves
@@ -415,8 +575,16 @@ let `run --dry-run` go for a while and watch the feed and the Matches tab.
   restarted Transmission, dry-run, log-only rules, the queue, manual
   pushes, `max_active`, history apply and reset, which torrents keep their
   info dict and the refetch on a late push, settings and rule writes);
-  every API route; and the crawler's message handling with a fake BEP 9
-  peer.
+  every API route and the guard in front of them (the header, host names,
+  origins, framing); hooks as real processes (the exit codes, the JSON on
+  stdout, a timeout that stops the hook together with the process it
+  started, the small environment, the engine's `judging` step with the
+  lock free while a hook runs, the hooks in post-processing, the `hook`
+  command); labels, `find` and `score`; the piece arithmetic of
+  `probe-plan` (a small file across a piece boundary, BEP 47 padding, the
+  short last piece, the budget); `hooks/ask-model.py` against a fake model
+  server, for both APIs; and the crawler's message handling with a fake
+  BEP 9 peer.
 - `tools/e2e.py` passes: eleven fixture torrents through the fake feed and
   the shipped rules into the fake Transmission, which writes the files;
   magnetifier moves ISOs and the zip to their routes, extracts the zip,
@@ -424,10 +592,21 @@ let `run --dry-run` go for a while and watch the feed and the Matches tab.
   folder, removes the torrents with their data, and the API is exercised
   on the way (queue approve/dismiss, hidden names in the feed, rule test,
   rule save and refusal of unknown keys, settings mask/save/refusal,
-  history preview, try magnet, torrent detail, downloads).
+  history preview, try magnet, torrent detail, downloads). An
+  `after_download` hook, a real Python process, turns one finished
+  download down; that torrent is removed with its data and marked
+  `rejected`, and its file never reaches the destination.
+- Both run on GitHub Actions for every push: Ubuntu and Windows, Python
+  3.11 and 3.13, followed by `install.sh` on Ubuntu and `install.ps1` under
+  Windows PowerShell 5.1.
+- `probe-plan` on two real torrents from archive.org (the Doom shareware
+  sets): 64 KB of small files there cost 1 MB of download.
 - The page was viewed in a browser on `tools/demo.py` data: all five
   tabs, the rule editor with "More options", the rule test, the history
-  preview, the reset dialog.
+  preview, the reset dialog; for 0.3.0, a label set from a torrent's
+  detail, a `before_download` hook saved in the Hooks box (the running
+  engine called it for the next matches), and the rule test with its
+  score against the labels, all through the guarded API.
 - Real crawls on Windows, on a home line: a short one in dry-run mode and
   an overnight one of 8.4 hours with "ask me first" rules (about 19
   torrents a minute fetched with their file lists, a quarter blocked by
@@ -442,16 +621,19 @@ let `run --dry-run` go for a while and watch the feed and the Matches tab.
   were removed from Transmission with their data, and the staging folder
   was empty afterwards. Before the two settings under "Transmission" were
   found, the same run sat at 0 bytes for half an hour.
-- Not tested: Linux itself (paths, p7zip, unrar, systemd; `install.sh` has
-  only been read, not run), a `zmq://` or `sqlite:` feed against a real
-  magnetico, the refetch of a dropped info dict against the real DHT, and
-  a Transmission restart under a real run (the renumbering is covered by
-  the unit tests).
+- Not tested: a real run on Linux (CI runs the tests, the e2e and
+  `install.sh` on Ubuntu, but no real Transmission, p7zip, unrar or
+  systemd), `ask-model.py` against a real model (only against the fake
+  server), hooks under a real Transmission (only the fake), a `zmq://` or
+  `sqlite:` feed against a real magnetico, the refetch of a dropped info
+  dict against the real DHT, and a Transmission restart under a real run
+  (the renumbering is covered by the unit tests).
 
 ## Not in this version
 
-Hooks for your own scripts, probe-first downloads and archives as
-containers (all in `DESIGN.md`, in that order), a login for the page,
-notifications, search over the store, a re-upload
+Probe-first downloads (`probe-plan` already computes what they cost),
+archives as containers, rules as scripts, and an agent beyond the model
+hook (all in `PLAN.md`, in that order); notifications, a re-upload
 fingerprint, peer-count rules, a qBittorrent adapter, BitTorrent v2
-torrents (the crawler fetches v1 info dicts).
+torrents (the crawler fetches v1 info dicts). There is no login for the
+page, and none is planned ("The page").

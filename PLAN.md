@@ -8,11 +8,17 @@ holds the goal and the rules; `DESIGN.md` the reasoning behind what exists;
 `DESIGN.md` and `README.md` and shorten it here. Dates are when things were
 decided, not deadlines.
 
+Updated on 7 December 2026 at 0.3.0: section 3 (hooks) is done, with its
+changes of direction written there; section 4 has its piece planner;
+section 8 has its first piece; section 9 drops the login form. GitHub
+Actions runs the unit tests, the e2e and both installers on Ubuntu and
+Windows for every push.
+
 ## How to use this plan
 
 - One step per branch and pull request, in the order below unless a reason
-  is written down here. A step ends with: unit tests, `tools/e2e.py` green,
-  README ("What was and was not tested", the test counts in two places, the
+  is written down here. A step ends with: unit tests, `tools/e2e.py` green
+  here and in CI on both systems, README ("What was and was not tested", the test counts in two places, the
   state line) and DESIGN updated, `__version__` bumped.
 - Decide small things yourself. Write a change of direction into this file
   first, with a line on why.
@@ -29,7 +35,7 @@ decided, not deadlines.
   and a one-minute hook under the lock freezes everything. The pattern in
   use: do the slow thing outside the lock, take the lock again, re-check the
   state before acting (`push_stored` and `metainfo_for` do this). Hooks run
-  on a worker thread like `PostWorker`.
+  on a worker thread (`HookWorker` in `hookrun.py`), like `PostWorker`.
 - The store has one writer, the engine thread, and commits in batches
   (`maybe_commit`). Keep it so; never write from a second connection.
 
@@ -119,9 +125,10 @@ decided, not deadlines.
   keys. A new key goes into the schema and defaults in `config.py`, into
   `rules.example.toml`, into the README's `rules.toml` section, and into the
   page's editor if a user should see it. Old files must still load.
-- Secrets (a model key) never go into `rules.toml`. The file names an
-  environment variable; the page masks the value as it does Transmission's
-  password.
+- Secrets (a model key) never go into `rules.toml` or a hook's settings
+  file. Those name an environment variable (`key_env` in
+  `hooks/ask-model.toml`), and `[hooks] pass_env` lets it through to the
+  hook; nothing else from the environment reaches a hook.
 
 ### Release discipline
 
@@ -164,8 +171,10 @@ Each is an hour or two and fixes something the first real run showed.
 ## 2. The first run on Linux
 
 Expected to work with small changes: the code is standard library and
-path-agnostic; `install.sh` has been read, not run. Do it on a throwaway VM
-or the eventual box with the recipe in section 11.
+path-agnostic, and since 0.3.0 CI runs the unit tests, the e2e and
+`install.sh` on Ubuntu. What is left is a real Transmission, the archive
+tools and systemd. Do it on a throwaway VM or the eventual box with the
+recipe in section 11.
 
 Traps
 
@@ -193,86 +202,47 @@ Done when both test torrents finish end to end on Linux, `install.sh
 --service` starts the unit, README says so, and the Linux-specific changes
 are in a pull request with notes.
 
-## 3. Hooks
+## 3. Hooks: done in 0.3.0
 
-Three points where a program of the user's runs with JSON on stdin and
-answers with its exit code. The application never judges content; hooks do.
-This is the base for probe-first, for the agent, and for anyone's scripts.
+Built as designed here, with the contract in README "Hooks": `hookrun.py`
+runs them; the engine's `judging` step (in `KEEP_INFO`) hands them to a
+`HookWorker` and takes the result back under the lock; post-processing
+runs `after_download` before the moves and `after_move` after them; a
+torrent still `judging` at startup is judged again; event `hook`; the
+`hook` command; the Hooks box in Settings; the note on the Matches rows
+and in the torrent detail; `hooks/echo.py` and `hooks/ask-model.py`; fake
+hooks in `tests/test_hooks.py` (including the lock left free while a slow
+hook runs, and a timeout that stops the hook and the process it started);
+the e2e has a hook turn one download down. A user can write a script that
+says no to a download and see why on the page.
 
-Configuration
+Changes from the design that was here, and why:
 
-```toml
-[hooks]                      # global; a rule may set the same keys to override
-before_download = []         # argv as a list: ["python", "hooks/ask-ollama.py", "--brief", "Doom 1.666 shareware"]
-after_download = []
-after_move = []
-timeout = 120                # seconds per call, one attempt
-on_error = "ask"             # a crash, timeout or odd exit code means: "ask" | "skip" | "allow"
-dry_run = false              # run and log the verdict, then act as if it said yes
-```
+- Exit codes 0, 10 and 20 instead of 0, 1 and 2: Python exits with 1 on a
+  crash and with 2 on a usage error, and neither may read as a verdict.
+- A `before_download` "ask" goes to `queued` (waits for the user), not to
+  `waiting`: `_promote_waiting` pushes waiting torrents by itself as soon
+  as a slot is free.
+- After a download, "ask" keeps the files with the note; there is no queue
+  to wait in at that point.
+- A dry engine (`run --dry-run`) runs no hooks; `[hooks] dry_run` is the
+  way to watch verdicts without acting on them.
+- `wanted` narrows only a `before_download` yes that leads straight to a
+  push.
+- No `match.tokens` and no `store.times_seen` in the payload: neither is
+  tracked yet. Add them when they are; fields are only ever added.
+- `[hooks] pass_env` names what a hook may see of the environment (a key
+  for a model); everything else is left out.
+- A rule's own hooks are set in `rules.toml`; the page keeps them when it
+  saves the rule but has no fields for them.
+- The module is `hookrun.py`: a `hooks.py` next to the `hooks/` folder is
+  a trap for imports.
+- The model hook is `hooks/ask-model.py`, not `ask-ollama.py`: its
+  settings are in a file of its own, and it speaks Ollama's API and the
+  OpenAI chat API (section 8).
 
-A list, not a string: no quoting rules and no shell on either system.
-Relative paths resolve against the folder of `rules.toml`.
-
-Contract
-
-- Stdin: one JSON object: `hook`; `torrent` (infohash, name, size, `files`
-  as `{index, path, size, type, wanted}`); `rule` (name, label, action);
-  `match` (tokens that matched, wanted indices); `store` (seen_at, times
-  seen); `paths` (after hooks: the staging folder and the files in it;
-  after_move: the final paths); `magnetifier` (version). Add fields, never
-  rename them.
-- Exit code: 0 yes (download, keep, fine), 1 no (skip, or reject with
-  removal), 2 ask (into the queue as `waiting`, with the hook's note).
-  Anything else, a timeout or a crash: `on_error`.
-- Stdout, optional JSON: `{"note": "...", "wanted": [indices]}`. The note is
-  stored and shown; `wanted` narrows the file selection (before_download
-  and the probe). The last lines of stderr are kept in the log on error.
-- Environment: a minimal one plus `MAGNETIFIER_HOOK` and
-  `MAGNETIFIER_CONFIG_DIR`. Working directory: the folder of `rules.toml`.
-
-Engine integration, the subtle part
-
-- `before_download` runs when a rule says download, before the push, and
-  not under the lock. New decision `judging` (in `KEEP_INFO`, so the info
-  dict survives): `handle` records it and hands the torrent to a
-  `HookWorker` (same shape as `PostWorker`: one thread, a queue, results
-  delivered to the engine under the lock). The result then does what the
-  queue's approve does today (the `_promote_waiting` path): push, or
-  `rejected` with note `hook: ...`, or `waiting`. `max_active` is checked at
-  push time as now.
-- `after_download` runs in `post.run_job` after `torrent-stop` and before
-  the moves, on the post thread. 1 means: remove the torrent with its data,
-  decision `rejected`, the hook's note. The probe (section 4) calls the same
-  hook with `probe: true`.
-- `after_move` runs at the end of `run_job` with the final paths; logged
-  only.
-- Resume: a torrent found in `judging` at startup is judged again; one
-  attempt is per run, not per lifetime.
-- Event `hook`: hook name, hash, exit code, duration, note, `acted`,
-  `dry_run`.
-
-Shipped examples in `hooks/`
-
-- `echo.py`: prints what it got to stderr and exits with the code in argv.
-  For tests and for seeing the contract.
-- `ask-ollama.py`: posts the brief and the torrent to a local Ollama
-  (`/api/chat` with `format: "json"`), asks for `{"verdict": "yes|no|unsure",
-  "why": "..."}`, returns 0, 1 or 2 and prints the why as the note. No key;
-  nothing leaves the machine. The model name is an argument.
-
-Tests
-
-- Fake hooks are small Python scripts the test writes into a temporary
-  folder: exit 0, 1, 2, sleep past the timeout, print bad JSON, crash.
-  Assert the decisions and notes, that `tried` stays set, and that the page
-  answers within a second while a slow hook runs (the lock is free).
-- e2e: one hook rejects one fixture and approves the rest; the rejected
-  torrent is removed with its data and marked.
-- Page: a Hooks box in Settings; the note on match and download rows.
-
-Done when a user can write a script that says no to a download and see why
-on the page.
+Still open from this section: the probe's call of `after_download` with
+`probe: true` (section 4).
 
 ## 4. Probe first
 
@@ -284,6 +254,14 @@ this size form the probe; they pass the blacklist but not `ext_allow`, which
 applies to the final selection); `probe_types = []` (optional narrowing,
 such as `["jpg", "png", "nfo", "txt"]`); `probe_timeout = "30m"`.
 
+Choosing the files: `probe.plan_probe` (0.3.0; the `probe-plan` command
+shows it) takes the files up to `probe_max_file_size` of `probe_types`,
+counts the pieces they touch and how much of other files comes with them,
+and with a budget keeps the cheapest files first. Use it for the
+selection, put its numbers (`download`, `along`) in the probe's note, and
+consider a `probe_budget` key once real torrents show what a sane default
+is.
+
 Mechanics
 
 - Push as today with `files-unwanted` for everything but the probe. Phase
@@ -293,9 +271,9 @@ Mechanics
   here). Then run `after_download` with `probe: true` and the probe paths.
   Exit 0: `files-wanted` for the rule's final selection, `torrent-start`
   if Transmission stopped it (ratio limits do that), phase `download`. Exit
-  1: remove with data, `rejected`. Exit 2: `waiting`, with the probe files
+  10: remove with data, `rejected`. Exit 20: `queued`, with the probe files
   viewable on the page (served read-only from staging through an endpoint
-  limited to the probe paths of waiting torrents; images and text only).
+  limited to the probe paths of queued torrents; images and text only).
 - No hook configured: the probe goes to the queue for the user. That is the
   "look at the cover" case.
 - A probe that does not finish within `probe_timeout` is `stalled`.
@@ -304,7 +282,7 @@ Traps
 
 - Pieces, not files: a small file shares pieces with its neighbours, so the
   probe pulls a few extra megabytes of the big files into `.part` files.
-  Expected, not a leak.
+  Expected, not a leak; `plan_probe` says how much (`along`).
 - After the probe completes, Transmission reports the torrent complete
   (status 6). The done detection in `_tick_download` must not run in phase
   `probing`.
@@ -357,8 +335,8 @@ sets.
   `post` (JSON) as today; shown in the match and download detail.
 - A queue row shows the probe files (images inline, text in a box) when it
   came from a probe.
-- Settings: the hooks box (3), archive mode in the rule editor (5), the
-  probe keys (4).
+- Settings: the hooks box (done in 0.3.0), archive mode in the rule editor
+  (5), the probe keys (4).
 - One file, no framework, served by the same process, as today.
 
 ## 7. Advanced rules as scripts
@@ -398,26 +376,41 @@ An optional judge and summariser on the user's own model (Ollama first) or
 a key the user supplies. Built on hooks and the store; the application never
 calls a model unless configured.
 
-Design
+Done in 0.3.0: `hooks/ask-model.py`, a `before_download` hook with its
+own settings file (`hooks/ask-model.toml`, from the example next to it):
+`provider` (`ollama` | `openai`, the latter for llama.cpp, LM Studio, vLLM
+or a hosted service), `url`, `model`, `key_env`, `timeout`,
+`min_confidence`, `no_brief`, `max_files`, `structured`, and `[briefs]`, a
+brief per rule name. It sends the brief, the name and the file list (in a
+block marked as data, since the names come from strangers), asks for
+`{"verdict": "yes|no|unsure", "confidence": 0..1, "why": "..."}` with a
+JSON schema at temperature 0, and maps `unsure` or low confidence to ask;
+an unreachable model or an answer of the wrong shape exits 3, an error
+for `on_error`. The why is the hook's note, so it is stored and shown.
+Tested against a fake server only.
 
-- `[agent] provider = "ollama" | "openai-compatible" | "anthropic"`, `url`,
-  `model`, `key_env` (the environment variable holding the key), `brief`
-  per rule (`brief = "the 1993 shareware release of Doom, version 1.666,
-  any packaging"`), `may = ["judge"]` (later `"approve"` within limits and
-  `"summarize"`), `max_approvals_per_day`, `max_gb_per_day`, and `dry_run =
-  true` by default.
-- Judging: a built-in before/after hook sends the brief, the name and the
-  file list, and for probes the small files (text inline, images as base64
-  for a multimodal model), and asks for `{"verdict": "yes|no|unsure",
-  "confidence": 0..1, "why": "..."}` in JSON mode. `unsure`, or confidence
-  under the threshold, means ask. Every answer is stored with its why.
+Change of direction: there is no `[agent]` section in `rules.toml`. The
+app never calls a model, so the model's settings belong to the program
+that does, and `rules.toml` only names it. Whatever the agent grows into
+keeps its settings the same way.
+
+Design for what is left
+
+- Limits, when the hook decides more than a yes or no per torrent:
+  `may = ["judge"]` (later `"approve"` within limits and `"summarize"`),
+  `max_approvals_per_day`, `max_gb_per_day`, `dry_run = true` by default;
+  in the hook's settings file.
+- Judging probes: the same hook at `after_download` with `probe: true`
+  sends the small files too (text inline, images as base64 for a
+  multimodal model).
 - Summaries: a `summary` command and a page card: what was found, taken and
   rejected and why over the last night, from the store, with an optional
   model paraphrase.
-- Provider code: one module, one function per provider, JSON over `urllib`,
-  no SDKs (the standard-library rule). Read the provider's current
-  documentation for endpoints and model names when implementing; they
-  change, and memory is wrong about them.
+- Provider code: one function per provider, JSON over `urllib`, no SDKs
+  (the standard-library rule); `ask-model.py` has Ollama and the OpenAI
+  chat API, and Anthropic's Messages API would be a third. Read the
+  provider's current documentation for endpoints and model names when
+  implementing; they change, and memory is wrong about them.
 - Privacy: only names, file lists and probe files go to the model; with
   Ollama nothing leaves the machine. Say so on the page.
 
@@ -429,10 +422,16 @@ it because hooks run on their own thread.
 
 ## 9. Before a box on the internet
 
-- The page: bind `127.0.0.1` and reach it over an SSH tunnel, or add a token
-  (`[web] token_env = "MAGNETIFIER_TOKEN"`, a login form that sets an
-  HttpOnly cookie, same-origin checks on writes, a small rate limit on the
-  form). Nothing in the page is safe to expose without one of the two.
+- The page: bind `127.0.0.1` and reach it over an SSH tunnel (`ssh -L
+  5190:127.0.0.1:5190 box`), or put a reverse proxy with its own
+  authentication in front and add its host name to `web_hosts`. There is
+  no login form and none is planned (changed on 7 December 2026; AGENTS.md
+  declines a login system). Since 0.3.0 the server refuses a write without
+  the `X-Magnetifier` header, from another origin, or for a host name it
+  does not know, and the page cannot be framed. That covers other web
+  sites in your own browser (cross-site requests, DNS rebinding), not
+  someone who can reach the port. Nothing in the page is safe to expose
+  without the tunnel or the proxy.
 - A dedicated user and a systemd unit with `ProtectSystem=strict`,
   `ReadWritePaths=` for the folder, staging and destinations,
   `PrivateTmp=yes`, `NoNewPrivileges=yes`.
@@ -453,15 +452,25 @@ it because hooks run on their own thread.
 - A downloader of our own: outgoing connections only at first, rarest-first
   pieces, per-file selection, no seeding, resume from disk; the crawler
   already speaks the wire for metadata. Large; only when someone wants it.
-- Notifications (a hook can already post anywhere), search over the store,
-  a re-upload fingerprint (same file list, other name), peer-count rules
+- Notifications (an `after_move` hook can already post anywhere), a
+  re-upload fingerprint (same file list, other name), peer-count rules
   (needs an adapter that reports scrape counts), BitTorrent v2.
 
 ## 11. How to verify: the recipes
 
-Unit tests: `python -m unittest discover -s tests` (about 11 s). End to
-end: `python tools/e2e.py` (fake feed, fake Transmission that writes files).
-Page: `python tools/demo.py`.
+Unit tests: `python -m unittest discover -s tests` (203 tests, about 30
+s). End to end: `python tools/e2e.py` (fake feed, fake Transmission that
+writes files; needs pyzmq). Page: `python tools/demo.py`. CI:
+`.github/workflows/ci.yml` runs the first two and both installers on
+Ubuntu and Windows for every push; look at the run before calling a step
+done.
+
+A hook on one torrent: `python magnetifier.py hook before_download
+<file.torrent> --payload` prints what the hook would get, and without
+`--payload` runs it and prints the verdict; nothing is stored or sent. For
+the model hook with a real model: Ollama running with a model pulled,
+`hooks/ask-model.example.toml` copied to `hooks/ask-model.toml` with
+`model` and a brief for the rule, then the same command.
 
 Real run, with official or freeware torrents only (a Debian or Ubuntu
 netinst, the Doom shareware set on archive.org):

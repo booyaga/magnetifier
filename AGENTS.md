@@ -25,13 +25,17 @@ The end state we are working towards, in order of distance:
    Red Alert map they shared in 2005, the rules should be able to say so.
 2. **Judgment downstream, through hooks.** magnetifier finds and downloads;
    scripts decide. Hooks before download, after download and after the move
-   take the find as JSON and answer with an exit code. Probe-first downloads
-   (take the small files, judge, then take the rest) belong here.
+   take the find as JSON and answer with an exit code: 0 yes, 10 no, 20 ask
+   (there since 0.3.0). Probe-first downloads (take the small files, judge,
+   then take the rest) belong here; what a probe costs in pieces is
+   computed already (`probe-plan`).
 3. **An agent of the user's own.** A monitor or decision-maker that uses a
    local model (Ollama and the like) or an API key the user supplies, to
    varying degrees: from "tell me what came in tonight" to "judge every find
    against what I am searching for and clean up the misses". It is built on
    the hooks, it is optional, and the app never calls a model on its own.
+   The first piece is `hooks/ask-model.py`, a hook that asks the user's
+   model whether a find is what a rule is looking for.
 4. **No hard dependency on Transmission.** Transmission is the downloader
    today because it is good at it and it is behind a clear RPC. The crawler
    and the rules are already ours; a downloader of our own comes when
@@ -55,13 +59,30 @@ written down in `DESIGN.md`, not by accident.
   call whatever the user configured; the app itself does not.
 - **The page is one file**, `web/index.html`, no build step, no framework.
   Every setting in `rules.toml` must be editable on the page, and the page
-  must work without a login on a box on the user's own network.
+  must work without a login on a box on the user's own network. What stands
+  in for a login: a write to its API needs the `X-Magnetifier` header, a
+  host name the server knows and no foreign origin. Keep those checks.
 - **`rules.toml` is the single source of truth.** The page rewrites it; the
   engine reloads it; the command line reads it. Unknown keys are refused so
   that a typo cannot be silently ignored.
-- **Everything seen is kept, and nothing is taken twice.** A torrent tried
-  under one rule is never taken by another unless the user resets the tried
-  flags on purpose, and the reset warns about re-downloads.
+- **Script first.** Every capability works without a model and is a
+  command first (`find`, `label`, `score`, `hook`, `probe-plan` and the
+  ones before them), with JSON out where a script reads it. The page, the
+  hooks and any agent or MCP server call those commands or the same
+  functions; none of them holds logic of its own, writes the store or talks
+  to Transmission directly. A model never owns state: it proposes, and
+  magnetifier checks and records. Whatever an agent can do, a script run
+  from cron can do too.
+- **Hooks are processes with a contract.** An argument list, never a shell;
+  JSON on stdin, whose fields are added and never renamed; the verdict in
+  the exit code (0 yes, 10 no, 20 ask; anything else is an error for
+  `on_error`); a timeout that stops the hook with everything it started; a
+  small environment. No hook runs while `Engine.lock` is held.
+- **Everything seen is kept, and nothing is taken twice.** Unless the user
+  sets `history_days` (which drops old untried torrents, never tried or
+  labelled ones), the store forgets nothing. A torrent tried under one rule
+  is never taken by another unless the user resets the tried flags on
+  purpose, and the reset warns about re-downloads.
 - **Nothing retries forever.** Extraction is one attempt per method with a
   timeout; a corrupt archive is reported and left alone. Metadata fetches
   have a bounded number of tries. If something can get stuck, it needs a
@@ -84,9 +105,10 @@ written down in `DESIGN.md`, not by accident.
   what comes next, in which order, with the designs and the traps for each
   step. Start the next step from there unless the person you work for says
   otherwise. Then read the module you are touching. The modules are small
-  on purpose: `crawler.py`,
-  `matching.py`, `config.py`, `store.py`, `transmission.py`, `post.py`,
-  `magnetifier.py` (engine and commands), `webui.py`, `web/index.html`.
+  on purpose: `crawler.py`, `matching.py`, `config.py`, `store.py`,
+  `transmission.py`, `post.py`, `hookrun.py`, `probe.py`, `magnetifier.py`
+  (engine and commands), `webui.py`, `web/index.html`, and the shipped
+  hooks in `hooks/`.
 - Keep the shape: a new capability is a new module or a new section of
   `rules.toml` with defaults, a page section, tests, and a paragraph in the
   README. If it changes a decision above, a paragraph in `DESIGN.md` too.
@@ -103,12 +125,14 @@ Say in your pull request what you ran. All three of these exist and are
 quick:
 
 ```
-python -m unittest discover -s tests     # unit tests (about 10 seconds)
-python tools/e2e.py                      # fake feed -> engine -> fake Transmission -> files on disk
+python -m unittest discover -s tests     # unit tests (about 30 seconds)
+python tools/e2e.py                      # fake feed -> engine -> fake Transmission -> files on disk (needs pyzmq)
 python tools/demo.py --port 5190         # the page on moving fake data, for anything that touches it
 ```
 
-They must pass before a pull request is opened. If your change touches
+They must pass before a pull request is opened. GitHub Actions runs the
+first two and both installers on Ubuntu and Windows for every push and
+pull request; a change that passes on one system only is not done. If your change touches
 Transmission or the DHT, say whether you ran it against the real thing; most
 of the project has only been proven against the fakes and short real
 crawls, and that is a fact to state, not hide. Do not run long or
@@ -144,9 +168,10 @@ the problem or the idea, or attach a patch to it. A bug report with the
 torrent name (if safe to share), the rule and the log lines is already a
 contribution.
 
-What is welcome: fixes with a test, more test coverage, the planned items
-in `DESIGN.md` in their order, better help texts, a Linux install script,
-real-world reports from a box with a real Transmission.
+What is welcome: fixes with a test, more test coverage, the next steps in
+`PLAN.md` in their order, better help texts, hooks that others could use
+too (in `hooks/`, with a test), real-world reports from a box with a real
+Transmission, above all on Linux.
 
 What will be declined: new dependencies without a strong reason, outside
 services of any kind, a login system, a second downloader before the first

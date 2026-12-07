@@ -63,7 +63,7 @@ from probe import info_dict, plan_probe
 from store import ACTIVE, ALL_DECISIONS, IN_TRANSMISSION, UNTRIED, KnownHashes, Store, Stored  # noqa: F401
 from transmission import Transmission, TransmissionError
 
-__version__ = "0.2.2"
+__version__ = "0.3.0"
 
 # Decisions for which a torrent's info dict is kept in the store (a rule took it).
 KEEP_INFO = {"pending", "queued", "waiting", "judging"}

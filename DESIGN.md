@@ -29,13 +29,44 @@ run downstream.
   safe for work. Trim it once your rules are real.
 - **Judgment is downstream.** magnetifier finds and downloads by rules; it
   does not know whether what it found is the right thing. Validation and
-  rejection belong to scripts outside it (planned: hooks, below).
+  rejection belong to programs outside it: the hooks.
+- **Hooks answer with exit codes 0, 10 and 20** (yes, no, ask), not 0, 1
+  and 2: a Python script that crashes exits with 1 and a usage error with
+  2, and a crash must never read as a verdict. Anything else, a timeout or
+  a program that does not start goes to `on_error`. A hook gets an argument
+  list (no shell), JSON on stdin and a small environment (keys only through
+  `pass_env`), and on a timeout it is stopped together with every process
+  it started (its own process group on Linux, `taskkill /T` on Windows), so
+  that a hook which started a model server does not leave it behind.
+- **Hooks never hold up the engine.** A torrent waiting for its
+  `before_download` hook is `judging`; a worker thread runs the hook and
+  hands the result back under the lock, which re-checks the state first.
+  A hook's "ask" puts the torrent in the queue for the user (`queued`), not
+  in the line for a free slot (`waiting`, which is pushed by itself). A dry
+  run runs no hooks; `[hooks] dry_run` is the way to watch verdicts without
+  acting on them. After a download, "ask" keeps the files with the hook's
+  note, since there is no queue to wait in at that point.
+- **A model is just a hook.** The app never calls a model.
+  `hooks/ask-model.py` keeps its settings (server, model, a brief per rule)
+  in a file of its own, and `rules.toml` only names the hook. A model can
+  only turn down what a rule took, never add to it. This replaced the
+  `[agent]` section once planned for `rules.toml`.
+- **Script first.** Every capability is a command over the store first
+  (`find`, `label`, `score`, `hook`, `probe-plan`); the page, the hooks and
+  any agent use the same functions. Labels (relevant or irrelevant, per
+  rule) are kept so that a rule or a hook is measured by `score` rather
+  than guessed at.
 - **Post-processing never retries.** Extraction is one attempt per method
   with a timeout; a corrupt archive is left as it is and reported, never
   looped on.
 - **It is a personal tool first.** No login on the page, the Transmission
   password in the settings file, no outside services. It is meant for a
-  box on your own network.
+  box on your own network. What the page does guard against is other web
+  sites in your own browser: a write needs a custom header, which a
+  cross-site request cannot carry without the server's permission (never
+  given), a host name the server knows (against DNS rebinding) and no
+  foreign origin, and the page refuses to be framed. On a box that others
+  can reach, bind it to `127.0.0.1` and use an SSH tunnel.
 
 ## Facts the design rests on
 
@@ -69,42 +100,38 @@ part of that road.
 The order, the designs to start from and the traps of each step are in
 `PLAN.md`; this list is the summary.
 
-1. **Hooks.** Three points where a script of yours is run with JSON on
-   stdin and answers with its exit code, one attempt, with a timeout:
-   *before download* (the torrent's name, file list and rule: allow or
-   skip), *after download, before the move* (the finished files: keep or
-   reject; reject removes files and torrent and marks it rejected by the
-   hook, with the script's note on the page), *after the move* (the final
-   paths, for whatever comes next). Per rule or global. An example script
-   that asks an LLM whether the find is the thing being searched for; the
-   app itself never talks to anything.
-2. **Probe first.** A rule takes only the small files (covers, nfo,
+Hooks were the first item of this list; they are done (0.3.0) and their
+decisions are above.
+
+1. **Probe first.** A rule takes only the small files (covers, nfo,
    samples), the after-download hook judges them, and only then the big
    files are selected in the same torrent, which is still in Transmission.
-3. **Archives as containers.** Per rule: archives are the goal (keep them
+   A probe costs pieces, not files; `probe.py` computes that (0.3.0) and
+   is what will choose the probe's files.
+2. **Archives as containers.** Per rule: archives are the goal (keep them
    closed) or containers (unpack, keep only the listed types, route the
    kept files by type, discard the rest); all parts of a wanted archive
    selected together; incomplete sets rejected before download; nested
    archives to a set depth.
-4. An install script for a Linux box and for Windows: done in 0.2.2
-   (`install.sh`, `install.ps1`; a clone plus the script is the pack). What
-   is left of this step is the first run on a Linux box.
-5. **Advanced rules as scripts.** A rule may be a Python function (or a
+3. The first run on a Linux box. The installers exist (0.2.2), and CI runs
+   the tests, the e2e and `install.sh` on Ubuntu (0.3.0); a real
+   Transmission on Linux has not been tried yet.
+4. **Advanced rules as scripts.** A rule may be a Python function (or a
    file of them) over a documented object: the torrent's name, tokens,
    files with sizes and types, what the store knows about it, and what a
    hook answered. The form rules compile to the same calls, so both modes
    share one engine and one test suite.
-6. **The agent.** A hook implementation that talks to a local model
-   (Ollama's API first) or a user-supplied key, with the user's search
-   intent as its brief: judge a find, summarise a night, decide within
-   limits the user set. Off by default; the app never calls a model
-   itself.
+5. **The agent.** Its first piece exists: `hooks/ask-model.py` asks the
+   user's model (Ollama, or any server with the OpenAI chat API) about each
+   find, with a brief per rule. Next: judging probes (the small files
+   themselves), a summary of a night, and decisions within limits the user
+   set. Off by default; the app never calls a model itself.
 
 ## Later, when wanted
 
 A downloader of our own (so Transmission becomes one adapter), a
-qBittorrent adapter, notifications, search over the store, a re-upload
-fingerprint, peer-count rules, BitTorrent v2.
+qBittorrent adapter, notifications, a re-upload fingerprint, peer-count
+rules, BitTorrent v2.
 
 ## What will bite (function, not security)
 
@@ -117,6 +144,13 @@ fingerprint, peer-count rules, BitTorrent v2.
   (anything with "model", "family", "young" or "trap" in the name).
 - A magnet from an outside feed can still download a second of unwanted
   pieces before `files-unwanted` applies; metainfo adds have no window.
+- Pieces, not files: taking only some files of a torrent still downloads
+  whole pieces, and a small file that shares a piece with a big one pulls
+  part of the big one along (`probe-plan` shows how much). Torrents with
+  BEP 47 padding files avoid this.
+- Models say yes too easily, and a local model on a small box can take
+  minutes per answer. `min_confidence` is the brake, and `[hooks] timeout`
+  must be longer than the model hook's own `timeout`.
 - Transmission numbers its torrents per session. The watch list is keyed
   by those numbers for the RPC calls, but every poll asks by infohash and
   re-keys the list when the numbers moved (`renumbered`); the page looks
