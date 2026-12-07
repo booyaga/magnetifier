@@ -14,6 +14,15 @@ section 8 has its first piece; section 9 drops the login form. GitHub
 Actions runs the unit tests, the e2e and both installers on Ubuntu and
 Windows for every push.
 
+Updated again on 7 December 2026 at 0.4.0: three things for finds that
+come back are done, from section 10 and the outside reviews: re-uploads
+recognised by their exact file sizes, a second chance (`wake`) for a
+download that failed for want of peers when the crawler sees its hash
+again, and a version for every rule, kept with what it decided (README,
+"Re-uploads, second chances and rule versions"). Section 4 now plans the
+probe by piece and skips a torrent whose pieces alone blow the budget;
+section 0 has the Transmission 4.1 RPC change.
+
 ## How to use this plan
 
 - One step per branch and pull request, in the order below unless a reason
@@ -43,13 +52,16 @@ Windows for every push.
 
 - A torrent is taken once: `tried` plus a decision. Every new outcome (a
   hook's no, a probe's no) lands in a decision that keeps `tried` set, or
-  the next rule takes the torrent again.
+  the next rule takes the torrent again. `reupload` is untried on purpose:
+  when the copy that was taken fails, `apply` takes the re-upload.
 - Think about the crash between two steps. After a restart `resume()` puts a
   `done` torrent back with `posted = False`, so the moves run again: a move
   whose source is gone and whose target exists is a success, not an error,
   and so is a remove from Transmission that answers "not found".
 - Nothing retries forever: one attempt per method, a timeout, a note, a
-  terminal decision. The reset button is the only way back.
+  terminal decision. The ways back are the reset button and `wake`, which
+  takes a `nometa` or `stalled` torrent again only when the crawler sees
+  its hash anew, and at most `wake` times (a counter in the store).
 
 ### Untrusted strings
 
@@ -108,6 +120,13 @@ Windows for every push.
   GUI client; closing its window does.
 - Two settings matter, found the hard way: a fixed peer port and
   `bind-address-ipv6` written out as `::` (README, "Transmission").
+- The RPC protocol: 4.1 added a JSON-RPC 2.0 API (snake_case names) and
+  deprecated the old protocol, which still works (our run on 4.1.4 used
+  it). `transmission.py` speaks the old one; adapt it when a release drops
+  the old protocol, not before. Then: JSON-RPC 2.0 requests with named
+  parameters, snake_case names, `wanted` as booleans, and the server's
+  `X-Transmission-Rpc-Version` header on a 409 tells which protocol it
+  speaks.
 
 ### Network facts
 
@@ -257,10 +276,14 @@ such as `["jpg", "png", "nfo", "txt"]`); `probe_timeout = "30m"`.
 Choosing the files: `probe.plan_probe` (0.3.0; the `probe-plan` command
 shows it) takes the files up to `probe_max_file_size` of `probe_types`,
 counts the pieces they touch and how much of other files comes with them,
-and with a budget keeps the cheapest files first. Use it for the
-selection, put its numbers (`download`, `along`) in the probe's note, and
-consider a `probe_budget` key once real torrents show what a sane default
-is.
+and with a budget keeps the cheapest files first. Plan by piece, never by
+file size (see Traps). Use it for the selection, put its numbers
+(`download`, `along`) in the probe's note, and add a `probe_budget` key
+(bytes of whole pieces, not of files) once real torrents show what a sane
+default is. A torrent whose pieces alone blow the budget is skipped: an
+empty plan (`probe-plan` exits 1) means decision `rejected` with the cost
+in the note, never a whole download instead; `push` on the page still
+takes it if the user wants it.
 
 Mechanics
 
@@ -280,9 +303,11 @@ Mechanics
 
 Traps
 
-- Pieces, not files: a small file shares pieces with its neighbours, so the
-  probe pulls a few extra megabytes of the big files into `.part` files.
-  Expected, not a leak; `plan_probe` says how much (`along`).
+- Pieces, not files: Transmission fetches whole pieces, and a file costs
+  every piece it touches. A 4 KB info file that straddles two 16 MiB
+  pieces costs 32 MiB, nearly all of it bytes of its neighbours, which
+  land in `.part` files. Expected, not a leak; `plan_probe` says how much
+  (`download`, `along`), and the budget counts those bytes.
 - After the probe completes, Transmission reports the torrent complete
   (status 6). The done detection in `_tick_download` must not run in phase
   `probing`.
@@ -452,13 +477,18 @@ it because hooks run on their own thread.
 - A downloader of our own: outgoing connections only at first, rarest-first
   pieces, per-file selection, no seeding, resume from disk; the crawler
   already speaks the wire for metadata. Large; only when someone wants it.
-- Notifications (an `after_move` hook can already post anywhere), a
-  re-upload fingerprint (same file list, other name), peer-count rules
-  (needs an adapter that reports scrape counts), BitTorrent v2.
+- Notifications (an `after_move` hook can already post anywhere),
+  peer-count rules (needs an adapter that reports scrape counts),
+  BitTorrent v2.
+- Re-uploads by content: the size hash (0.4.0) misses single files of a
+  whole number of MiB, and so most Linux ISOs, which are padded to whole
+  MiB. For single-file torrents the `pieces` field is the same for the
+  same file at the same piece length; a hash of it, taken when the info
+  dict arrives, would catch them. Only if the misses show up in practice.
 
 ## 11. How to verify: the recipes
 
-Unit tests: `python -m unittest discover -s tests` (203 tests, about 30
+Unit tests: `python -m unittest discover -s tests` (219 tests, about 30
 s). End to end: `python tools/e2e.py` (fake feed, fake Transmission that
 writes files; needs pyzmq). Page: `python tools/demo.py`. CI:
 `.github/workflows/ci.yml` runs the first two and both installers on

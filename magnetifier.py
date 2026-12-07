@@ -22,6 +22,8 @@ Python 3.11 or newer, standard library only (pyzmq only for a magnetico feed).
     python magnetifier.py reset [--apply]       # clear the tried flags
     python magnetifier.py stats
     python magnetifier.py find [words ...] [--files] [--rule R] [--type jpg] [--label relevant] ...
+    python magnetifier.py find --same-files <infohash>      # renamed re-uploads: the same file sizes
+    python magnetifier.py versions [rule]       # every rule version kept, with what it decided
     python magnetifier.py label <infohash> relevant|irrelevant|clear [--rule R] [--note TEXT]
     python magnetifier.py score [rule]          # the rules against the labels
     python magnetifier.py hook <hook> <magnet | infohash | file.torrent | JSON line> [--rule R]
@@ -60,13 +62,16 @@ from matching import (MANUAL_RULE, FileCheck, Match, Rule, Torrent, check_files,
                       parse_size)
 from post import PostJob, PostWorker
 from probe import info_dict, plan_probe
-from store import ACTIVE, ALL_DECISIONS, IN_TRANSMISSION, UNTRIED, KnownHashes, Store, Stored  # noqa: F401
+from store import (ACTIVE, ALL_DECISIONS, IN_TRANSMISSION, UNTRIED, WAKE_FROM, KnownHashes, Store,  # noqa: F401
+                   Stored, sizes_hash)
 from transmission import Transmission, TransmissionError
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 # Decisions for which a torrent's info dict is kept in the store (a rule took it).
 KEEP_INFO = {"pending", "queued", "waiting", "judging"}
+# What _decide gives a match a rule is about to take (or would, in a dry run).
+TAKING = KEEP_INFO | {"dry"}
 REFETCH_TIMEOUT = 15.0      # seconds to look for a dropped info dict in the DHT before using a magnet
 
 TR_FIELDS = ["id", "name", "hashString", "percentDone", "status", "isFinished", "leftUntilDone", "rateDownload",
@@ -399,6 +404,7 @@ class Engine:
         self.threads: list[threading.Thread] = []
         self._stop = threading.Event()
         self._last_prune = time.monotonic()
+        store.note_rules(self.rules)
 
     # -- rates ------------------------------------------------------------
 
@@ -437,6 +443,14 @@ class Engine:
             return "waiting"
         return "pending"
 
+    def _reupload(self, torrent: Torrent, decision: str) -> str:
+        """For a match about to be taken: a note naming an earlier copy of the
+        same files (store.sizes_hash) that was taken already; "" if none."""
+        if decision not in TAKING:
+            return ""
+        copy = self.store.same_files(torrent)
+        return f"same files as {copy['name']!r} ({copy['decision']}), {copy['infohash']}" if copy else ""
+
     def handle(self, torrent: Torrent, metainfo: bytes | None = None) -> str:
         with self.lock:
             self.counts["seen"] += 1
@@ -444,11 +458,15 @@ class Engine:
             hit = self.cfg.bl.check(torrent)
             match = None if hit else first_match(self.rules, torrent, self.cfg.bl)
             decision = "blocked" if hit else self._decide(match)
+            note = hit or self._reupload(torrent, decision) or None
+            if note and not hit:
+                decision = "reupload"
             rule_name = match.rule.name if match else None
             # The info dict (with every piece hash, ~60 KB) is kept only for torrents a rule takes;
             # a later rule that takes an old torrent fetches it again (see metainfo_for).
             keep = metainfo if decision in KEEP_INFO else None
-            if not self.store.insert(torrent, rule_name, decision, info=keep, note=hit or None):
+            if not self.store.insert(torrent, rule_name, decision, info=keep, note=note,
+                                     version=match.rule.version if match else None):
                 self.counts["repeat"] += 1
                 return "repeat"
             self.counts["new"] += 1
@@ -476,7 +494,8 @@ class Engine:
             fc = match.files
             self.log.event("match", hash=torrent.infohash, name=torrent.name, rule=rule_name, decision=decision,
                            wanted=len(fc.wanted) if fc else None, files=fc.nfiles if fc else None,
-                           wanted_bytes=fc.wanted_bytes if fc else None, total_bytes=fc.total_bytes if fc else None)
+                           wanted_bytes=fc.wanted_bytes if fc else None, total_bytes=fc.total_bytes if fc else None,
+                           version=match.rule.version, note=note)
             self.counts[decision] += 1
             return decision
 
@@ -491,6 +510,41 @@ class Engine:
         elif kind == "attempt":
             with self.lock:
                 self.store.seen_attempt(args[0], bool(args[1]))
+        elif kind == "wake":
+            self.wake(args[0])
+
+    def wake(self, infohash: str) -> str:
+        """Our crawler saw a torrent again that failed for want of peers
+        (nometa, stalled): it may have peers now. Its rule takes it as a fresh
+        match (a hook or "ask" decides again), at most [downloads] wake times.
+        Returns the new decision, or "" when it stays as it is."""
+        with self.lock:
+            stored = self.store.get(infohash)
+            limit = int(self.cfg.downloads.get("wake") or 0)
+            if stored is None or stored.decision not in WAKE_FROM or stored.wakes >= limit or self.dry:
+                return ""
+            t = stored.torrent
+            rule = self.cfg.rules_by_name.get(stored.rule or "")
+            if rule is None or not rule.enabled or rule.action != "download" or self.cfg.bl.check(t):
+                return ""
+            m, _ = evaluate(rule, t, self.cfg.bl)
+            if m is None or self.store.same_files(t):        # no longer matches, or another copy was taken
+                return ""
+            n = self.store.add_wake(infohash)
+            decision = self._decide(m)
+            self.store.set_decision(infohash, decision, rule=rule.name, version=rule.version,
+                                    note=f"seen in the DHT again (wake {n} of {limit})")
+            self.counts["woken"] += 1
+            if decision == "pending":
+                decision = self.pusher.push(t, m, stored.info)
+            else:
+                self.counts[decision] += 1
+                if decision == "judging":
+                    self._submit_judging(infohash)
+            self.log.event("woken", hash=infohash, name=t.name, rule=rule.name, was=stored.decision, wake=n,
+                           decision=decision)
+            self.store.maybe_commit(force=True)
+            return decision
 
     def drain(self, limit: int = 500) -> int:
         n = 0
@@ -539,7 +593,7 @@ class Engine:
             if m is None:
                 self.store.set_decision(h, "rejected", note=reason)
                 continue
-            self.store.set_decision(h, "pending", rule=rule.name)
+            self.store.set_decision(h, "pending", rule=rule.name, version=rule.version)
             self.pusher.push(stored.torrent, m, self.metainfo_for(stored))
 
     def metainfo_for(self, stored, timeout: float = REFETCH_TIMEOUT) -> bytes | None:
@@ -642,7 +696,7 @@ class Engine:
                             decision, note = "rejected", f"hook: {m.files.reason}"
                 decision = decision or self._decide_taken(m)
         if decision == "pending":
-            self.store.set_decision(t.infohash, "pending", rule=rule.name, note=note)
+            self.store.set_decision(t.infohash, "pending", rule=rule.name, note=note, version=rule.version)
             decision = self.pusher.push(t, m, metainfo)       # the pusher counts its outcomes
         else:
             self.store.set_decision(t.infohash, decision, note=note)
@@ -681,6 +735,7 @@ class Engine:
             self.cfg = cfg
             self.rules = cfg.rules
             self.rules_error = ""
+            self.store.note_rules(self.rules)
         self.log.event("rules-reloaded", rules=len(cfg.rules))
         return True
 
@@ -693,6 +748,7 @@ class Engine:
             save_config(self.cfg)
             self.rules = self.cfg.rules
             self.rules_error = ""
+            self.store.note_rules(self.rules)
         self.log.event("rules-saved", rules=len(cleaned))
 
     def update_settings(self, section: str, values: dict) -> dict:
@@ -733,16 +789,20 @@ class Engine:
                 if not push:
                     continue
                 decision = self._decide(match)
+                note = self._reupload(t, decision) or None
+                if note:
+                    decision = "reupload"
                 decisions[decision] += 1
+                version = match.rule.version
                 if decision == "pending":
                     full = self.store.get(t.infohash)
-                    self.store.set_decision(t.infohash, "pending", rule=match.rule.name)
+                    self.store.set_decision(t.infohash, "pending", rule=match.rule.name, version=version)
                     decisions[self.pusher.push(t, match, self.metainfo_for(full) if full else None)] += 1
                     decisions["pending"] -= 1
                 else:
-                    self.store.set_decision(t.infohash, decision, rule=match.rule.name)
+                    self.store.set_decision(t.infohash, decision, rule=match.rule.name, version=version, note=note)
                     self.log.event("match", hash=t.infohash, name=t.name, rule=match.rule.name, decision=decision,
-                                   source="history")
+                                   source="history", version=version, note=note)
                     if decision == "judging":
                         self._submit_judging(t.infohash)
             self.store.maybe_commit(force=True)
@@ -792,10 +852,10 @@ class Engine:
             else:
                 match = Match(rule, None)
             if self.max_active_reached():
-                self.store.set_decision(infohash, "waiting", rule=rule.name)
+                self.store.set_decision(infohash, "waiting", rule=rule.name, version=rule.version)
                 self.store.maybe_commit(force=True)
                 return "waiting"
-            self.store.set_decision(infohash, "pending", rule=rule.name)
+            self.store.set_decision(infohash, "pending", rule=rule.name, version=rule.version)
             result = self.pusher.push(torrent, match, metainfo)
             self.store.maybe_commit(force=True)
             return result
@@ -875,9 +935,9 @@ class Engine:
                 if existing and existing.decision in IN_TRANSMISSION:
                     raise ValueError(f"already in Transmission ({existing.decision})")
                 if existing is None:
-                    self.store.insert(torrent, rule.name, "pending", info=metainfo)
+                    self.store.insert(torrent, rule.name, "pending", info=metainfo, version=rule.version)
                 else:
-                    self.store.set_decision(torrent.infohash, "pending", rule=rule.name)
+                    self.store.set_decision(torrent.infohash, "pending", rule=rule.name, version=rule.version)
                 out["decision"] = self.pusher.push(torrent, m, metainfo)
                 self.store.maybe_commit(force=True)
         return out
@@ -893,15 +953,16 @@ class Engine:
         cr = self.crawler.snapshot() if self.crawler else {}
         print(f"[magnetifier] seen={c['seen']} new={c['new']} blocked={c['blocked']} matched={c['matched']} "
               f"download={c['download']} done={c['done']} finished={c['finished']} queued={c['queued']} "
-              f"waiting={c['waiting']} dup={c['dup']} rejected={c['rejected']} nometa={c['nometa']} "
-              f"stalled={c['stalled']} error={c['error']} active={active}"
+              f"waiting={c['waiting']} dup={c['dup']} reupload={c['reupload']} rejected={c['rejected']} "
+              f"nometa={c['nometa']} stalled={c['stalled']} woken={c['woken']} error={c['error']} active={active}"
               + (f" | crawler nodes={cr.get('nodes')} samples={cr.get('samples')} fetched={cr.get('fetched')} "
                  f"failed={cr.get('failed')} queue={cr.get('queue')}" if cr else ""),
               file=sys.stderr, flush=True)
 
     def start_sources(self, source_spec: str | None = None, follow: bool = False, use_crawler: bool = True) -> None:
         if use_crawler and self.cfg.crawler.get("enabled", True):
-            self.known = KnownHashes(self.store.path, lambda: self.cfg.crawler)
+            self.known = KnownHashes(self.store.path, lambda: self.cfg.crawler,
+                                     seen_again=lambda h: self.emit("wake", h))
             self.crawler = Crawler(lambda: self.cfg.crawler, self.known, self.emit, self.log.event)
             self.crawler.start()
             self.source = "dht"
@@ -1120,7 +1181,7 @@ def _open(cfg: Config, args, need_transmission: bool) -> tuple[Store, Log, Pushe
 
 def _print_rule(r: Rule) -> None:
     kw = lambda ks: ", ".join(k.raw for k in ks) or "-"  # noqa: E731
-    print(f"  [{r.name}] action={r.action} scope={r.scope}{' substring' if r.substring else ''}"
+    print(f"  [{r.name}] version={r.version} action={r.action} scope={r.scope}{' substring' if r.substring else ''}"
           f"{' ask-first' if r.ask else ''}{'' if r.enabled else ' DISABLED'}")
     print(f"    require_any: {kw(r.require_any)}   require_all: {kw(r.require_all)}   exclude: {kw(r.exclude)}")
     if r.regex or r.regex_exclude:
@@ -1270,7 +1331,9 @@ def cmd_inject(cfg: Config, args) -> int:
         return 0
     store, log, pusher = _open(cfg, args, need_transmission=True)
     try:
-        store.insert(torrent, match.rule.name, "pending", info=metainfo)
+        store.note_rules([match.rule])
+        if not store.insert(torrent, match.rule.name, "pending", info=metainfo, version=match.rule.version):
+            store.set_decision(torrent.infohash, "pending", rule=match.rule.name, version=match.rule.version)
         decision = pusher.push(torrent, match, metainfo)
         if decision == "pending":
             print("added; waiting for metadata (up to metadata_timeout) ...")
@@ -1289,6 +1352,7 @@ def cmd_rerun(cfg: Config, args) -> int:
     store, log, pusher = _open(cfg, args, need_transmission=args.push)
     matched = pushed = 0
     try:
+        store.note_rules([rule])
         for stored in list(store.iter_torrents(untried_only=not args.all)):
             if stored.decision in IN_TRANSMISSION:
                 continue
@@ -1301,7 +1365,7 @@ def cmd_rerun(cfg: Config, args) -> int:
             matched += 1
             if args.push and rule.action == "download":
                 full = store.get(t.infohash)
-                store.set_decision(t.infohash, "pending", rule=rule.name)
+                store.set_decision(t.infohash, "pending", rule=rule.name, version=rule.version)
                 pusher.push(t, m, full.info if full else None)
                 pushed += 1
             else:
@@ -1409,18 +1473,49 @@ def _size_arg(v: str | None) -> int | None:
 
 def cmd_find(cfg: Config, args) -> int:
     store, _, _ = _open(cfg, args, need_transmission=False)
+    same = args.same_files.strip().lower() if args.same_files else None
     try:
+        if same:
+            stored = store.get(same)
+            if stored is None:
+                print(f"find: {same} is not in the store", file=sys.stderr)
+                return 2
+            if sizes_hash(stored.torrent.files) is None:
+                print("find: its file sizes say too little to compare (under 1 MiB in all, or one size only "
+                      "that is under 100 MiB or a whole number of MiB)", file=sys.stderr)
+                return 1
         rows = store.find(args.words, in_files=args.files, rule=args.rule, decision=args.decision,
                           label=args.label, label_rule=args.label_rule,
                           types=[x for t in args.type or [] for x in t.split(",")],
                           size_min=_size_arg(args.min_size), size_max=_size_arg(args.max_size),
-                          since=int(time.time() - args.days * 86400) if args.days else None, limit=args.limit)
+                          since=int(time.time() - args.days * 86400) if args.days else None, limit=args.limit,
+                          version=args.rule_version, same_as=same)
     finally:
         store.close()
     for r in rows:
         r["magnet"] = make_magnet(r["infohash"], r["name"])
         print(json.dumps(r, ensure_ascii=False))
     print(f"find: {len(rows)} found{' (the limit)' if len(rows) >= args.limit else ''}", file=sys.stderr)
+    return 0 if rows else 1
+
+
+def cmd_versions(cfg: Config, args) -> int:
+    """Every version of the rules the store kept, oldest first per rule, with
+    what each decided; "current" marks the version in rules.toml now."""
+    store, _, _ = _open(cfg, args, need_transmission=False)
+    try:
+        store.note_rules(cfg.rules)
+        store.maybe_commit(force=True)
+        rows = store.rule_versions(args.rule)
+    finally:
+        store.close()
+    now = {r.name: r.version for r in cfg.rules}
+    for r in rows:
+        r["current"] = now.get(r["rule"]) == r["version"]
+        r["first_at"] = datetime.fromtimestamp(r["first_at"], timezone.utc).isoformat(timespec="seconds")
+        print(json.dumps(r, ensure_ascii=False))
+    if not rows:
+        print(f"versions: none kept{' for ' + repr(args.rule) if args.rule else ''}", file=sys.stderr)
     return 0 if rows else 1
 
 
@@ -1560,8 +1655,15 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--min-size", help="total size, e.g. 700M")
     p.add_argument("--max-size")
     p.add_argument("--days", type=float, default=0, help="seen in the last N days")
+    p.add_argument("--rule-version", help="decided by this rule version (see the versions command)")
+    p.add_argument("--same-files", metavar="INFOHASH",
+                   help="other torrents with exactly the same file sizes: renamed re-uploads")
     p.add_argument("--limit", type=int, default=50)
     p.set_defaults(fn=cmd_find)
+
+    p = sub.add_parser("versions", help="every rule version kept, with its definition and what it decided")
+    p.add_argument("rule", nargs="?")
+    p.set_defaults(fn=cmd_versions)
 
     p = sub.add_parser("label", help="mark a stored torrent relevant or irrelevant to a rule (score uses it)")
     p.add_argument("infohash")

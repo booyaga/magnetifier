@@ -245,6 +245,8 @@ class GuardTests(WebBase):
         code, r = self.api("/api/queue/" + H("07") + "/dismiss", {}, marker=False)
         self.assertEqual(code, 403)
         self.assertIn("X-Magnetifier", r["error"])
+        for _ in range(60):     # without reading the body first, some of these were reset on Windows
+            self.assertEqual(self.api("/api/rules", {"rules": []}, marker=False)[0], 403)
         self.assertEqual(self.e.store.get(H("07")).decision, "none", "nothing happened")
         self.assertEqual(self.api("/api/status")[0], 200, "a GET needs no header")
 

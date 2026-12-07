@@ -33,7 +33,7 @@
   .tag.download, .tag.finished { background:#dff3e6; color:var(--ok); }
   .tag.pending, .tag.queued, .tag.waiting, .tag.done, .tag.judging { background:#fdf0d8; color:var(--warn); }
   .tag.dup, .tag.rejected, .tag.nometa, .tag.error, .tag.gone, .tag.stalled, .tag.post-failed, .tag.blocked { background:#fbe3e3; color:var(--bad); }
-  .tag.dry { background:#e3eefb; color:#2b5aa6; } .tag.log { background:#e9e4f7; color:#5b3f9e; }
+  .tag.dry, .tag.reupload { background:#e3eefb; color:#2b5aa6; } .tag.log { background:#e9e4f7; color:#5b3f9e; }
   .bar { height:8px; background:var(--soft); border-radius:4px; overflow:hidden; min-width:120px; }
   .bar i { display:block; height:100%; background:var(--accent); }
   button, input, select, textarea { font:inherit; }
@@ -515,6 +515,7 @@ const SCHEMA = [
     ['seed_hours', 'int', 'With "seed": move anyway after this many hours', '0 = wait for Transmission'],
     ['max_active', 'int', 'Downloads at once', '0 = no limit; further matches wait for a free slot'],
     ['stall_hours', 'int', 'Drop a download with no progress for this many hours', '0 = never; the torrent and its data are removed'],
+    ['wake', 'int', 'Take a failed download again when the DHT shows it again', 'For torrents that got no metadata or stalled for want of peers: at most this many times each; 0 = never'],
     ['metadata_timeout', 'int', 'Seconds a magnet may wait for its metadata in Transmission', 'Only for torrents without metadata on file (outside feeds); then it is removed'],
     ['poll_interval', 'int', 'Seconds between looks at Transmission', ''],
   ]],

@@ -78,5 +78,35 @@ class FindLabelScoreTests(CommandBase):
         self.assertEqual(self.run_cmd("score", "linux-iso")[1][0]["irrelevant"], 0)
 
 
+class SameFilesVersionsTests(CommandBase):
+    def test_find_same_files(self):
+        s = Store(self.db)
+        s.insert(T(5, "debian 12 netinst (renamed)", [("netinst/d.iso", 600_000_000)]), None, "none")
+        s.close()
+        h = lambda n: f"{n:040x}"  # noqa: E731
+        code, rows, _ = self.run_cmd("find", "--same-files", h(1))
+        self.assertEqual((code, [r["name"] for r in rows]), (0, ["debian 12 netinst (renamed)"]))
+        self.assertEqual(rows[0]["sizes_hash"], self.run_cmd("find", "--same-files", h(5))[1][0]["sizes_hash"])
+        code, rows, err = self.run_cmd("find", "--same-files", h(3))
+        self.assertEqual((code, rows), (1, []))
+        self.assertIn("say too little", err, "one file of 50 MB: too common a size to compare")
+        self.assertEqual(self.run_cmd("find", "--same-files", "f" * 40)[0], 2)
+
+    def test_versions(self):
+        v = self.cfg.rules_by_name["linux-iso"].version
+        s = Store(self.db)
+        s.insert(T(6, "ubuntu-24.04-server.iso", [("ubuntu-24.04-server.iso", 3_000_000_000)]), "linux-iso",
+                 "queued", version=v)
+        s.close()
+        code, rows, _ = self.run_cmd("versions")
+        self.assertEqual(code, 0)
+        self.assertEqual([(r["rule"], r["version"], r["current"], r["decided"]) for r in rows],
+                         [("linux-iso", v, True, {"queued": 1})])
+        self.assertEqual(rows[0]["definition"]["require_any"], ["debian", "ubuntu"])
+        code, rows, _ = self.run_cmd("find", "--rule-version", v)
+        self.assertEqual([r["name"] for r in rows], ["ubuntu-24.04-server.iso"])
+        self.assertEqual(self.run_cmd("versions", "nope")[0], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

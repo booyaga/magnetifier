@@ -164,6 +164,20 @@ class RuleCompileTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             clean_routes("= /data")
 
+    def test_rule_version(self):
+        base = {"name": "doom", "require_any": ["Doom", "quake"], "size_min": "1G", "ext_allow": [".wad", "zip"]}
+        v = compile_rule(base).version
+        self.assertRegex(v, r"^[0-9a-f]{12}$")
+        same = {"name": "renamed", "require_any": ["QUAKE", "doom"], "size_min": 1073741824, "ext_allow": ["zip", "wad"],
+                "action": "log", "label": "games", "destination": "/games", "ask": True, "enabled": False,
+                "before_download": ["python", "hooks/echo.py"]}
+        self.assertEqual(compile_rule(same).version, v, "only what decides the matches counts, as compiled")
+        for change in ({"require_any": ["doom"]}, {"size_min": "2G"}, {"exclude": ["beta"]}, {"scope": "name"},
+                       {"files_need_keywords": True}, {"regex": "doom"}):
+            self.assertNotEqual(compile_rule({**base, **change}).version, v, change)
+        self.assertNotEqual(compile_rule(base, {"ext_deny": ["exe"]}).version, v, "[defaults] are part of it")
+        self.assertEqual(MANUAL_RULE.version, "")
+
 
 class FileFilterTests(unittest.TestCase):
     def test_types_and_sizes(self):

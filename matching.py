@@ -8,6 +8,8 @@ blacklist is checked before any rule and rejects the whole torrent.
 from __future__ import annotations
 
 import fnmatch
+import hashlib
+import json
 import re
 import unicodedata
 from dataclasses import dataclass, field
@@ -228,6 +230,10 @@ RULE_KEY_ORDER = [
     "before_download", "after_download", "after_move",
 ]
 RULE_KEYS = set(RULE_KEY_ORDER)
+# The keys that decide what a rule matches and which files it takes: its version (rule_version).
+MATCH_KEYS = ["require_any", "require_all", "exclude", "substring", "regex", "regex_exclude", "scope",
+              "ext_allow", "ext_deny", "min_allowed_share", "size_min", "size_max", "file_size_min",
+              "file_size_max", "max_files", "files_need_keywords", "files_use_blacklist"]
 LIST_KEYS = {"require_any", "require_all", "exclude", "ext_allow", "ext_deny"}
 BOOL_KEYS = {"enabled", "ask", "substring", "files_need_keywords", "files_use_blacklist", "keep_structure"}
 SIZE_KEYS = {"size_min", "size_max", "file_size_min", "file_size_max"}
@@ -266,6 +272,28 @@ class Rule:
     before_download: list[str] | None = None   # hooks of the rule's own (None = [hooks]; [] = none)
     after_download: list[str] | None = None
     after_move: list[str] | None = None
+    version: str = ""                  # rule_version(): set by compile_rule
+
+
+def rule_definition(rule: Rule) -> dict:
+    """What decides a rule's matches, as compiled: "1G" and 1073741824 are the
+    same, keyword case and list order are not part of it."""
+    out = {}
+    for k in MATCH_KEYS:
+        v = getattr(rule, k)
+        if isinstance(v, list):
+            v = sorted(x.norm if isinstance(x, Keyword) else x for x in v)
+        elif isinstance(v, re.Pattern):
+            v = v.pattern
+        out[k] = v
+    return out
+
+
+def rule_version(rule: Rule) -> str:
+    """12 hex characters that change when what the rule matches can change.
+    Its name, action, label, hooks and where its files go are not part of it."""
+    text = json.dumps(rule_definition(rule), sort_keys=True, ensure_ascii=False)
+    return hashlib.sha1(text.encode("utf-8")).hexdigest()[:12]
 
 
 def _ext_list(values) -> list[str]:
@@ -415,6 +443,7 @@ def compile_rule(raw: dict, defaults: dict | None = None) -> Rule:
     if not (rule.require_any or rule.require_all or rule.regex or rule.ext_allow):
         raise ValueError(f"rule {name!r} would match everything: give it require_any, "
                          "require_all, regex or ext_allow")
+    rule.version = rule_version(rule)
     return rule
 
 

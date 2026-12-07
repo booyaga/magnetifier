@@ -125,6 +125,9 @@ class SectionTests(unittest.TestCase):
             check_section("downloads", {"poll_interval": "0"})
         with self.assertRaisesRegex(ValueError, "negative"):
             check_section("downloads", {"max_active": -1})
+        with self.assertRaisesRegex(ValueError, r"\[downloads\] wake must not be negative"):
+            check_section("downloads", {"wake": "-1"})
+        self.assertEqual(check_section("downloads", {"wake": "0"})["wake"], 0, "0: never")
         with self.assertRaisesRegex(ValueError, "whole number"):
             check_section("crawler", {"max_rps": "fast"})
         with self.assertRaisesRegex(ValueError, "unknown keys"):

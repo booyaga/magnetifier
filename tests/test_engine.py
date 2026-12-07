@@ -570,5 +570,109 @@ class ConfigEditingTests(EngineBase):
         self.assertEqual(len(e.rules), 2, "the old rules stay in force")
 
 
+def renamed_nature():
+    """nature()'s files under other names: a renamed re-upload, with another infohash."""
+    return make_metainfo("nature wallpapers 4k REPACK", [("pics/a.jpg", 5_000_000), ("pics/b.png", 4_000_000),
+                                                          ("info.txt", 2000)])
+
+
+class ReuploadWakeVersionTests(EngineBase):
+    def stall(self, e: mg.Engine, h: str) -> None:
+        """Lets a download stall, as the pusher drops one with no progress."""
+        e.cfg.downloads["stall_hours"] = 1e-7
+        time.sleep(0.02)
+        force_tick(e)
+        e.cfg.downloads["stall_hours"] = 48
+        self.assertEqual(e.store.get(h).decision, "stalled")
+
+    def test_a_renamed_reupload_is_not_taken_again(self):
+        tr = FakeTransmission()
+        e = self.engine(tr=tr)
+        t, meta = nature()
+        self.assertEqual(e.handle(t, meta), "download")
+        t2, meta2 = renamed_nature()
+        self.assertEqual(e.handle(t2, meta2), "reupload")
+        row = e.store.get(t2.infohash)
+        self.assertEqual((row.rule, row.tried, row.note),
+                         ("photo-packs", False, f"same files as 'Nature Wallpapers 4K' (download), {t.infohash}"))
+        self.assertEqual(len(tr.of_kind("add")), 1, "nothing is sent for the copy")
+        self.assertEqual(e.all_counts()["reupload"], 1)
+        self.stall(e, t.infohash)
+        out = e.apply_history(push=True)
+        self.assertEqual(out["decisions"], {"pending": 1}, "the copy that was taken failed: apply takes the other")
+        self.assertEqual(e.store.get(t2.infohash).decision, "pending")
+
+    def test_a_dry_run_shows_reuploads_too(self):
+        e = self.engine(dry=True)
+        t, meta = nature()
+        e.store.insert(t, "photo-packs", "finished")
+        self.assertEqual(e.handle(*renamed_nature()), "reupload")
+
+    def test_wake_a_stalled_download_seen_again(self):
+        tr = FakeTransmission()
+        e = self.engine(tr=tr)
+        t, meta = nature()
+        e.handle(t, meta)
+        self.stall(e, t.infohash)
+        e.emit("wake", t.infohash)                  # what the crawler's KnownHashes sends
+        e.drain()
+        row = e.store.get(t.infohash)
+        self.assertEqual((row.decision, row.wakes, row.note), ("download", 1, "seen in the DHT again (wake 1 of 2)"))
+        self.assertEqual(tr.of_kind("add")[-1][:3], ("add", t.infohash, True), "pushed with the info dict it kept")
+        self.assertEqual(e.all_counts()["woken"], 1)
+        self.assertEqual(e.wake(t.infohash), "", "only a torrent that failed is woken")
+        self.stall(e, t.infohash)
+        self.assertEqual(e.wake(t.infohash), "download")
+        self.stall(e, t.infohash)
+        self.assertEqual(e.wake(t.infohash), "", "at most [downloads] wake times")
+        self.assertEqual(e.store.get(t.infohash).wakes, 2)
+
+    def test_wake_needs_its_rule_and_no_other_copy(self):
+        tr = FakeTransmission()
+        e = self.engine(tr=tr)
+        t, meta = nature()
+        e.handle(t, meta)
+        self.stall(e, t.infohash)
+        e.cfg.downloads["wake"] = 0
+        self.assertEqual(e.wake(t.infohash), "", "wake = 0: never")
+        e.cfg.downloads["wake"] = 2
+        e.replace_rules([ISO_RULE])
+        self.assertEqual(e.wake(t.infohash), "", "its rule is gone")
+        e.replace_rules([dict(PHOTO_RULE, ask=True)])
+        t2, meta2 = renamed_nature()
+        self.assertEqual(e.handle(t2, meta2), "queued", "the copy that was taken failed: the re-upload is taken")
+        self.assertEqual(e.wake(t.infohash), "", "another copy was taken meanwhile")
+        e.dismiss(t2.infohash)
+        self.assertEqual(e.wake(t.infohash), "queued", "a fresh match of its rule: ask first asks again")
+        self.assertEqual(e.store.get(t.infohash).wakes, 1)
+
+    def test_a_dry_engine_wakes_nothing(self):
+        e = self.engine(dry=True)
+        t, _ = nature()
+        e.store.insert(t, "photo-packs", "stalled")
+        self.assertEqual(e.wake(t.infohash), "")
+
+    def test_rule_versions_are_kept_with_what_they_decided(self):
+        tr = FakeTransmission()
+        e = self.engine(tr=tr)
+        v1 = e.cfg.rules_by_name["photo-packs"].version
+        t, meta = nature()
+        e.handle(t, meta)
+        e.replace_rules([ISO_RULE, DOOM_RULE, dict(PHOTO_RULE, require_any=["wallpaper", "nature", "landscape"]),
+                         LOG_RULE])
+        v2 = e.cfg.rules_by_name["photo-packs"].version
+        self.assertNotEqual(v1, v2)
+        t3, meta3 = make_metainfo("Landscape pack", [("1.jpg", 3_000_000), ("2.jpg", 3_100_000)])
+        self.assertEqual(e.handle(t3, meta3), "download")
+        tr.progress(1, 1.0)
+        force_tick(e)
+        self.assertEqual(e.store.get(t.infohash).decision, "finished")
+        self.assertEqual([r["infohash"] for r in e.store.find(version=v1)], [t.infohash],
+                         "a download that ends under a newer version keeps the version that took it")
+        self.assertEqual([r["infohash"] for r in e.store.find(version=v2)], [t3.infohash])
+        self.assertEqual([(r["version"], r["decided"]) for r in e.store.rule_versions("photo-packs")],
+                         [(v1, {"finished": 1}), (v2, {"download": 1})])
+
+
 if __name__ == "__main__":
     unittest.main()

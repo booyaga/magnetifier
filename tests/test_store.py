@@ -1,3 +1,4 @@
+import json
 import sqlite3
 import sys
 import tempfile
@@ -7,8 +8,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from matching import Torrent  # noqa: E402
-from store import IN_TRANSMISSION, UNTRIED, KnownHashes, Store  # noqa: E402
+from matching import Torrent, compile_rule  # noqa: E402
+from store import IN_TRANSMISSION, MIB, UNTRIED, KnownHashes, Store, sizes_hash  # noqa: E402
 
 
 def T(n: int, name: str = "", files=None) -> Torrent:
@@ -176,6 +177,86 @@ class LabelAndFindTests(unittest.TestCase):
         self.assertEqual(f(label="any")[0]["labels"], [{"rule": "iso", "label": "relevant", "note": "a miss"}])
 
 
+class SameFilesVersionsWakesTests(unittest.TestCase):
+    """Re-uploads by file sizes, rule versions and the wake count, in the store."""
+
+    def setUp(self):
+        self.s = Store(":memory:")
+        self.addCleanup(self.s.close)
+
+    def test_sizes_hash(self):
+        a = sizes_hash([("Doom/doom1.wad", 4_196_020), ("Doom/readme.txt", 3_000), (".pad/100", 100)])
+        self.assertEqual(a, sizes_hash([("x.txt", 3_000), ("y.wad", 4_196_020)]), "names and padding do not count")
+        self.assertNotEqual(a, sizes_hash([("x.txt", 3_001), ("y.wad", 4_196_020)]))
+        self.assertEqual(len(a), 16)
+        for files, why in (([], "no files"), ([("a", 600_000), ("b", 400_000)], "under 1 MiB"),
+                           ([("a.img", 1_474_560), ("b.img", 1_474_560)], "one small size only"),
+                           ([("disk.img", 8 * 1024 * MIB)], "one size, a whole number of MiB"),
+                           ([("x.iso", 99 * MIB + 5)], "one size under 100 MiB")):
+            self.assertIsNone(sizes_hash(files), why)
+        self.assertIsNotNone(sizes_hash([("debian.iso", 661_651_456 + 3)]), "one large, odd size tells")
+
+    def test_same_files(self):
+        files = [("doom1.wad", 4_196_020), ("readme.txt", 3_000)]
+        self.s.insert(T(1, "DOOM shareware 1.9", files), "doom", "finished")
+        self.s.insert(T(2, "doom-sw-repack", [("d/DOOM1.WAD", 4_196_020), ("d/info.txt", 3_000)]), None, "none")
+        self.s.insert(T(3, "other", [("doom1.wad", 4_196_021), ("readme.txt", 3_000)]), None, "none")
+        self.assertEqual(self.s.same_files(T(2, "", files)),
+                         {"infohash": T(1).infohash, "name": "DOOM shareware 1.9", "decision": "finished"})
+        self.assertIsNone(self.s.same_files(T(1, "", files)), "the copy that was taken has no earlier copy taken")
+        self.s.set_decision(T(1).infohash, "stalled")
+        self.assertIsNone(self.s.same_files(T(2, "", files)), "a copy that failed does not count")
+        self.assertEqual(self.s.same_files(T(2, "", files), decisions=["stalled"])["infohash"], T(1).infohash)
+        self.assertEqual([r["infohash"] for r in self.s.find(same_as=T(2).infohash)], [T(1).infohash])
+        self.assertEqual(self.s.find(same_as=T(3).infohash), [])
+        self.s.set_files(T(3).infohash, [("w", 4_196_020), ("r", 3_000)])
+        self.assertEqual({r["infohash"] for r in self.s.find(same_as=T(1).infohash)},
+                         {T(2).infohash, T(3).infohash}, "the hash follows the file list")
+
+    def test_rule_version_column(self):
+        h = T(1).infohash
+        self.s.insert(T(1), "r", "queued", version="v1")
+        self.assertEqual(self.s.find()[0]["rule_version"], "v1")
+        self.s.set_decision(h, "download", rule="r")
+        self.assertEqual(self.s.find()[0]["rule_version"], "v1", "the same rule without a version keeps it")
+        self.s.set_decision(h, "finished")
+        self.assertEqual(self.s.find()[0]["rule_version"], "v1")
+        self.s.set_decision(h, "pending", rule="r", version="v2")
+        self.assertEqual(self.s.find(version="v2")[0]["infohash"], h)
+        self.s.set_decision(h, "pending", rule="manual")
+        self.assertIsNone(self.s.find()[0]["rule_version"], "another rule without a version clears it")
+        self.s.set_decision(h, "pending", rule="r", version="")
+        self.assertIsNone(self.s.find()[0]["rule_version"], '"" (the manual rule) is stored as none')
+        self.s.insert(T(2), None, "none", version="v1")
+        self.assertIsNone(self.s.find(decision="none")[0]["rule_version"], "no rule, no version")
+
+    def test_rule_versions_kept(self):
+        v1 = compile_rule({"name": "doom", "require_all": ["doom"]})
+        v2 = compile_rule({"name": "doom", "require_all": ["doom", "shareware"]})
+        self.s.note_rules([v1])
+        self.s.insert(T(1), "doom", "finished", version=v1.version)
+        self.s.insert(T(2), "doom", "log", version=v1.version)
+        self.s.note_rules([v2])
+        self.s.note_rules([v1])                     # put back: kept once, first_at unchanged
+        self.s.insert(T(3), "doom", "queued", version=v2.version)
+        rows = self.s.rule_versions("doom")
+        self.assertEqual([(r["version"], r["decided"]) for r in rows],
+                         [(v1.version, {"finished": 1, "log": 1}), (v2.version, {"queued": 1})])
+        self.assertEqual(rows[1]["definition"]["require_all"], ["doom", "shareware"])
+        self.assertEqual(self.s.rule_versions("nope"), [])
+        self.assertEqual(len(self.s.rule_versions()), 2)
+
+    def test_add_wake(self):
+        self.s.insert(T(1), "r", "stalled")
+        self.assertEqual((self.s.add_wake(T(1).infohash), self.s.add_wake(T(1).infohash)), (1, 2))
+        self.assertEqual(self.s.get(T(1).infohash).wakes, 2)
+        self.assertEqual(self.s.add_wake("f" * 40), 0)
+
+    def test_reupload_is_untried(self):
+        self.s.insert(T(1), "r", "reupload", note="same files as ...")
+        self.assertFalse(self.s.get(T(1).infohash).tried, "apply may take it later, once the other copy failed")
+
+
 class FileStoreTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -215,6 +296,9 @@ class FileStoreTests(unittest.TestCase):
                 decision TEXT NOT NULL, tr_id INTEGER, pushed_at INTEGER);""")
         con.execute("INSERT INTO torrents VALUES (?,?,?,?,?,?,?,?,?,?)",
                     ("a" * 40, "old", 1, 1, '[["x", 1]]', 1, "r", "download", 3, 1))
+        con.execute("INSERT INTO torrents VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    ("b" * 40, "old pair", 3 * MIB, 2, json.dumps([["a.bin", MIB], ["b.bin", 2 * MIB]]), 1, None,
+                     "none", None, None))
         con.commit()
         con.close()
         s = Store(self.path)
@@ -225,7 +309,27 @@ class FileStoreTests(unittest.TestCase):
         self.assertEqual(s.get("a" * 40).post, {"ok": True})
         self.assertEqual(s.active(), [])
         cols = {r[1] for r in s.db.execute("PRAGMA table_info(torrents)")}
-        self.assertTrue({"tried", "note", "info", "done_at", "post", "updated_at"} <= cols)
+        self.assertTrue({"tried", "note", "info", "done_at", "post", "updated_at", "sizes_hash", "wakes",
+                         "rule_version"} <= cols)
+        hashes = dict(s.db.execute("SELECT infohash, sizes_hash FROM torrents"))
+        self.assertEqual(hashes, {"a" * 40: None, "b" * 40: sizes_hash([("x", MIB), ("y", 2 * MIB)])},
+                         "the file sizes of a store from before 0.4.0 are hashed once, when it opens")
+        old = {r["infohash"]: r for r in s.find()}["b" * 40]
+        self.assertEqual((old["wakes"], old["rule_version"], s.get("b" * 40).wakes), (0, None, 0))
+        indexes = {r[1] for r in s.db.execute("PRAGMA index_list(torrents)")}
+        self.assertTrue({"torrents_sizes", "torrents_version"} <= indexes)
+
+    def test_known_hashes_report_failed_torrents_seen_again(self):
+        s = Store(self.path)
+        self.addCleanup(s.close)
+        for n, d in enumerate(["nometa", "stalled", "finished", "none"], 1):
+            s.insert(T(n), "r", d)
+        s.maybe_commit(force=True)
+        seen = []
+        known = KnownHashes(self.path, lambda: {}, seen_again=seen.append)
+        self.addCleanup(known.close)
+        self.assertEqual([known(T(n).infohash) for n in range(1, 5)], [True] * 4, "stored: never fetched again")
+        self.assertEqual(seen, [T(1).infohash, T(2).infohash], "only those that failed for want of peers")
 
     def test_stats_db_bytes(self):
         s = Store(self.path)

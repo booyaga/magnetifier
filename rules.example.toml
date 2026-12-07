@@ -52,6 +52,7 @@ staging_dir_local = ""
 poll_interval = 5
 metadata_timeout = 600
 stall_hours = 48
+wake = 2
 max_active = 0
 when_done = "move"
 seed_hours = 0

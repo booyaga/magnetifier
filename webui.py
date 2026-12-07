@@ -395,6 +395,17 @@ class Handler(BaseHTTPRequestHandler):
                 return "a POST from another site is refused"
         return ""
 
+    def _drain(self) -> None:
+        """Reads the body of a refused request (up to 1 MiB) before the reply:
+        Windows resets a socket closed with unread data, and the client would
+        get "connection reset" instead of the reason."""
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return
+        if 0 < n <= 1 << 20:
+            self.rfile.read(n)
+
     def _body(self) -> dict:
         n = int(self.headers.get("Content-Length") or 0)
         if n == 0:
@@ -413,6 +424,7 @@ class Handler(BaseHTTPRequestHandler):
         api = self.api
         refusal = self._refusal(method)
         if refusal:
+            self._drain()
             return self._json(403, {"error": refusal})
         try:
             if method == "GET" and not parts:

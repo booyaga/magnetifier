@@ -1,8 +1,10 @@
 """The store: one SQLite file with every torrent seen, its decision and its
-"tried" flag, the crawler's bookkeeping of hashes it has attempted, and the
-user's labels (this torrent is relevant, or not, to that rule)."""
+"tried" flag, the crawler's bookkeeping of hashes it has attempted, the
+user's labels (this torrent is relevant, or not, to that rule) and every
+version of the rules that decided something."""
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import time
@@ -10,17 +12,38 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Iterator
 
-from matching import Torrent, extension, normalize
+from matching import Rule, Torrent, extension, is_padding, normalize, rule_definition
 
-# Decisions. none/log/dry/blocked leave the torrent untried: a new rule may
-# take it later. Everything else counts as tried.
+# Decisions. none/log/dry/blocked/reupload leave the torrent untried: a new
+# rule (or apply, once the other copy failed) may take it later. Everything
+# else counts as tried.
 ACTIVE = {"pending", "download", "done"}           # in Transmission, watched by the pusher
 IN_TRANSMISSION = ACTIVE | {"dup"}
-UNTRIED = {"none", "log", "dry", "blocked"}
+UNTRIED = {"none", "log", "dry", "blocked", "reupload"}
 ALL_DECISIONS = ["none", "blocked", "log", "dry", "judging", "queued", "waiting", "pending", "download", "done",
-                 "finished", "post-failed", "stalled", "dup", "rejected", "nometa", "gone", "error",
+                 "finished", "post-failed", "stalled", "dup", "reupload", "rejected", "nometa", "gone", "error",
                  "dismissed"]
+# A copy with one of these was taken (or waits for a verdict): a renamed
+# re-upload of the same files is not taken again (decision "reupload").
+TAKEN = {"judging", "queued", "waiting", "pending", "download", "done", "finished", "post-failed", "dup"}
+# Failed for want of peers: taken again when the DHT shows the hash again ([downloads] wake).
+WAKE_FROM = {"nometa", "stalled"}
 LABELS = ("relevant", "irrelevant")
+MIB = 1 << 20
+
+
+def sizes_hash(files: Iterable[tuple[str, int]]) -> str | None:
+    """A hash of the exact sizes of a torrent's real files, sorted: the same
+    files under other names (a renamed re-upload with another infohash) give
+    the same hash. None when the sizes say too little to tell torrents apart:
+    under 1 MiB in all, or one size only that is under 100 MiB or a whole
+    number of MiB (disk images and test files come in such sizes)."""
+    sizes = sorted(int(s) for p, s in files if not is_padding(p))
+    if not sizes or sum(sizes) < MIB:
+        return None
+    if sizes[0] == sizes[-1] and (sizes[0] < 100 * MIB or sizes[0] % MIB == 0):
+        return None
+    return hashlib.sha1(",".join(map(str, sizes)).encode()).hexdigest()[:16]
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS torrents (
@@ -39,7 +62,17 @@ CREATE TABLE IF NOT EXISTS torrents (
     info       BLOB,
     done_at    INTEGER,
     post       TEXT,
-    updated_at INTEGER
+    updated_at INTEGER,
+    sizes_hash TEXT,                       -- sizes_hash(files): the same files under another name
+    wakes      INTEGER NOT NULL DEFAULT 0, -- times taken again after failing for want of peers
+    rule_version TEXT                      -- the version of the rule that decided (rule_versions)
+);
+CREATE TABLE IF NOT EXISTS rule_versions (
+    rule       TEXT NOT NULL,
+    version    TEXT NOT NULL,
+    definition TEXT NOT NULL,              -- matching.rule_definition as JSON
+    first_at   INTEGER NOT NULL,           -- when this version was first in force
+    PRIMARY KEY (rule, version)
 );
 CREATE TABLE IF NOT EXISTS seen (
     infohash     TEXT PRIMARY KEY,
@@ -63,10 +96,12 @@ INDEXES = """
 CREATE INDEX IF NOT EXISTS torrents_decision ON torrents(decision);
 CREATE INDEX IF NOT EXISTS torrents_seen ON torrents(seen_at);
 CREATE INDEX IF NOT EXISTS torrents_tried ON torrents(tried);
+CREATE INDEX IF NOT EXISTS torrents_sizes ON torrents(sizes_hash);
+CREATE INDEX IF NOT EXISTS torrents_version ON torrents(rule_version);
 """
 
 ROW_FIELDS = ["infohash", "name", "size", "nfiles", "seen_at", "rule", "decision", "tr_id", "pushed_at",
-              "tried", "note", "done_at", "post", "updated_at"]
+              "tried", "note", "done_at", "post", "updated_at", "sizes_hash", "wakes", "rule_version"]
 _ROW_SQL = ", ".join(ROW_FIELDS)
 
 
@@ -83,6 +118,7 @@ class Stored:
     pushed_at: int | None = None
     done_at: int | None = None
     post: dict | None = None
+    wakes: int = 0
 
 
 class Store:
@@ -105,36 +141,69 @@ class Store:
     def _migrate(self) -> None:
         have = {row[1] for row in self.db.execute("PRAGMA table_info(torrents)")}
         for col, decl in (("tried", "INTEGER NOT NULL DEFAULT 0"), ("note", "TEXT"), ("info", "BLOB"),
-                          ("done_at", "INTEGER"), ("post", "TEXT"), ("updated_at", "INTEGER")):
+                          ("done_at", "INTEGER"), ("post", "TEXT"), ("updated_at", "INTEGER"),
+                          ("sizes_hash", "TEXT"), ("wakes", "INTEGER NOT NULL DEFAULT 0"),
+                          ("rule_version", "TEXT")):
             if col not in have:
                 self.db.execute(f"ALTER TABLE torrents ADD COLUMN {col} {decl}")
+        if "sizes_hash" not in have:        # once, for a store from before 0.4.0
+            rows = self.db.execute("SELECT infohash, files FROM torrents").fetchall()
+            self.db.executemany("UPDATE torrents SET sizes_hash=? WHERE infohash=?",
+                                ((sizes_hash(json.loads(files)), h) for h, files in rows))
 
     # -- writes ---------------------------------------------------------------
 
     def insert(self, t: Torrent, rule: str | None, decision: str, info: bytes | None = None,
-               note: str | None = None) -> bool:
-        """INSERT OR IGNORE. Returns True when the torrent was new."""
+               note: str | None = None, version: str | None = None) -> bool:
+        """INSERT OR IGNORE. Returns True when the torrent was new. version is
+        the version of the rule that decided (Rule.version)."""
         now = int(time.time())
         cur = self.db.execute(
             "INSERT OR IGNORE INTO torrents(infohash, name, size, nfiles, files, seen_at, rule, decision, tried,"
-            " note, info, updated_at, pushed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " note, info, updated_at, pushed_at, sizes_hash, rule_version) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (t.infohash, t.name, t.total_size(), len(t.real_files()), json.dumps(t.files, ensure_ascii=False),
              now, rule, decision, 0 if decision in UNTRIED else 1, note, info, now,
-             now if decision in ("pending", "download", "queued", "waiting") else None))
+             now if decision in ("pending", "download", "queued", "waiting") else None,
+             sizes_hash(t.files), (version or None) if rule else None))
         self._dirty += 1
         return cur.rowcount == 1
 
     def set_decision(self, infohash: str, decision: str, tr_id: int | None = None, rule: str | None = None,
-                     note: str | None = None, post: dict | None = None) -> None:
+                     note: str | None = None, post: dict | None = None, version: str | None = None) -> None:
+        """version: the version of the rule that decided now (Rule.version; ""
+        for the manual rule). Without it the stored version stays, unless
+        another rule is named: then it is cleared."""
         now = int(time.time())
         self.db.execute(
             "UPDATE torrents SET decision=?, tr_id=COALESCE(?, tr_id), rule=COALESCE(?, rule),"
             " tried=CASE WHEN ? THEN tried ELSE 1 END,"
             " pushed_at=CASE WHEN ? IN ('download','pending','queued','waiting') THEN ? ELSE pushed_at END,"
             " done_at=CASE WHEN ? IN ('done','finished','post-failed') THEN COALESCE(done_at, ?) ELSE done_at END,"
-            " note=COALESCE(?, note), post=COALESCE(?, post), updated_at=? WHERE infohash=?",
+            " note=COALESCE(?, note), post=COALESCE(?, post), updated_at=?,"
+            " rule_version=CASE WHEN ? IS NOT NULL THEN NULLIF(?, '')"
+            " WHEN ? IS NOT NULL AND ? IS NOT rule THEN NULL ELSE rule_version END WHERE infohash=?",
             (decision, tr_id, rule, decision in UNTRIED, decision, now, decision, now, note,
-             json.dumps(post, ensure_ascii=False) if post is not None else None, now, infohash))
+             json.dumps(post, ensure_ascii=False) if post is not None else None, now,
+             version, version, rule, rule, infohash))
+        self._dirty += 1
+
+    def add_wake(self, infohash: str) -> int:
+        """Counts one more wake (taken again after failing for want of peers); returns the count."""
+        self.db.execute("UPDATE torrents SET wakes=wakes+1 WHERE infohash=?", (infohash,))
+        self._dirty += 1
+        row = self.db.execute("SELECT wakes FROM torrents WHERE infohash=?", (infohash,)).fetchone()
+        return int(row[0]) if row else 0
+
+    def note_rules(self, rules: Iterable[Rule]) -> None:
+        """Keeps every rule version put in force: its name, version, definition
+        and when it was first seen. Old versions stay, so what a rule matched
+        before an edit can still be asked (rule_versions, find --rule-version)."""
+        now = int(time.time())
+        for r in rules:
+            if r.version:
+                self.db.execute("INSERT OR IGNORE INTO rule_versions(rule, version, definition, first_at)"
+                                " VALUES (?,?,?,?)", (r.name, r.version,
+                                                      json.dumps(rule_definition(r), ensure_ascii=False), now))
         self._dirty += 1
 
     def set_tr_id(self, infohash: str, tr_id: int) -> None:
@@ -143,17 +212,15 @@ class Store:
         self._dirty += 1
 
     def set_info(self, infohash: str, info: bytes, files: list[tuple[str, int]] | None = None) -> None:
+        self.db.execute("UPDATE torrents SET info=? WHERE infohash=?", (info, infohash))
         if files is not None:
-            self.db.execute("UPDATE torrents SET info=?, files=?, size=?, nfiles=? WHERE infohash=?",
-                            (info, json.dumps(files, ensure_ascii=False),
-                             sum(s for _, s in files), len(files), infohash))
-        else:
-            self.db.execute("UPDATE torrents SET info=? WHERE infohash=?", (info, infohash))
+            self.set_files(infohash, files)
         self._dirty += 1
 
     def set_files(self, infohash: str, files: list[tuple[str, int]]) -> None:
-        self.db.execute("UPDATE torrents SET files=?, size=?, nfiles=? WHERE infohash=?",
-                        (json.dumps(files, ensure_ascii=False), sum(s for _, s in files), len(files), infohash))
+        self.db.execute("UPDATE torrents SET files=?, size=?, nfiles=?, sizes_hash=? WHERE infohash=?",
+                        (json.dumps(files, ensure_ascii=False), sum(s for _, s in files), len(files),
+                         sizes_hash(files), infohash))
         self._dirty += 1
 
     def reset_tried(self) -> int:
@@ -217,13 +284,43 @@ class Store:
 
     def get(self, infohash: str) -> Stored | None:
         row = self.db.execute(
-            "SELECT infohash, name, files, decision, rule, tr_id, tried, note, info, seen_at, pushed_at, done_at, post"
-            " FROM torrents WHERE infohash=?", (infohash,)).fetchone()
+            "SELECT infohash, name, files, decision, rule, tr_id, tried, note, info, seen_at, pushed_at, done_at, post,"
+            " wakes FROM torrents WHERE infohash=?", (infohash,)).fetchone()
         if row is None:
             return None
-        h, name, files, decision, rule, tr_id, tried, note, info, seen_at, pushed_at, done_at, post = row
+        h, name, files, decision, rule, tr_id, tried, note, info, seen_at, pushed_at, done_at, post, wakes = row
         return Stored(self._torrent(h, name, files), decision, rule, tr_id, bool(tried), note, info,
-                      seen_at, pushed_at, done_at, json.loads(post) if post else None)
+                      seen_at, pushed_at, done_at, json.loads(post) if post else None, int(wakes or 0))
+
+    def same_files(self, t: Torrent, decisions: Iterable[str] = TAKEN) -> dict | None:
+        """The first stored torrent, other than t, with the same file sizes
+        (sizes_hash) and one of these decisions; None if there is none or if
+        t's sizes say too little."""
+        fp = sizes_hash(t.files)
+        ds = list(decisions)
+        if fp is None or not ds:
+            return None
+        row = self.db.execute(
+            f"SELECT infohash, name, decision FROM torrents WHERE sizes_hash=? AND infohash!=?"
+            f" AND decision IN ({','.join('?' * len(ds))}) ORDER BY seen_at, rowid LIMIT 1",
+            (fp, t.infohash, *ds)).fetchone()
+        return dict(zip(("infohash", "name", "decision"), row)) if row else None
+
+    def rule_versions(self, rule: str | None = None) -> list[dict]:
+        """Every rule version kept, per rule oldest first, with what each decided
+        (stored torrents by decision, as last decided)."""
+        sql, params = "SELECT rule, version, definition, first_at FROM rule_versions", []
+        if rule:
+            sql += " WHERE rule=?"
+            params.append(rule)
+        out = []
+        for name, version, definition, first_at in self.db.execute(sql + " ORDER BY rule, first_at, rowid",
+                                                                   params).fetchall():
+            decided = dict(self.db.execute("SELECT decision, COUNT(*) FROM torrents WHERE rule_version=? AND rule=?"
+                                           " GROUP BY decision ORDER BY decision", (version, name)))
+            out.append({"rule": name, "version": version, "first_at": first_at, "decided": decided,
+                        "definition": json.loads(definition)})
+        return out
 
     def _rows(self, sql: str, params: Iterable) -> list[dict]:
         out = []
@@ -321,11 +418,14 @@ class Store:
     def find(self, words: Iterable[str] = (), in_files: bool = False, rule: str | None = None,
              decision: str | None = None, label: str | None = None, label_rule: str | None = None,
              types: Iterable[str] = (), size_min: int | None = None, size_max: int | None = None,
-             since: int | None = None, limit: int = 50) -> list[dict]:
+             since: int | None = None, limit: int = 50, version: str | None = None,
+             same_as: str | None = None) -> list[dict]:
         """Newest first. Every word must occur in the name (or, with in_files, in
         the name or a file path), compared after NFKC + casefold. types keeps
         torrents with at least one file of those extensions. label is relevant,
-        irrelevant or any. Blocked torrents are never returned."""
+        irrelevant or any. version keeps what that rule version decided;
+        same_as, the other torrents with the same file sizes as that infohash.
+        Blocked torrents are never returned."""
         words = [normalize(w) for w in words if w.strip()]
         types = [normalize(t).lstrip(".") for t in types if t.strip()]
         where, params = ["decision != 'blocked'"], []
@@ -355,6 +455,12 @@ class Store:
         if since is not None:
             where.append("seen_at >= ?")
             params.append(since)
+        if version:
+            where.append("rule_version=?")
+            params.append(version)
+        if same_as:
+            where.append("sizes_hash=(SELECT sizes_hash FROM torrents WHERE infohash=?) AND infohash!=?")
+            params += [same_as, same_as]
         sql = (f"SELECT {_ROW_SQL}, files FROM torrents WHERE " + " AND ".join(where) +
                " ORDER BY seen_at DESC, rowid DESC")
         out = []
@@ -392,10 +498,13 @@ class Store:
 class KnownHashes:
     """A read-only view for the crawler's thread: is this hash already stored,
     or attempted too recently / too often to try again? WAL mode lets this
-    second connection read while the main one writes."""
+    second connection read while the main one writes. A stored torrent that
+    failed for want of peers (WAKE_FROM) is also reported to seen_again: the
+    DHT shows it again, so it may have peers now (Engine.wake decides)."""
 
-    def __init__(self, path: str, settings_get):
+    def __init__(self, path: str, settings_get, seen_again=None):
         self.settings_get = settings_get
+        self.seen_again = seen_again
         if path == ":memory:":
             self.db = None
         else:
@@ -405,7 +514,10 @@ class KnownHashes:
         if self.db is None:
             return False
         try:
-            if self.db.execute("SELECT 1 FROM torrents WHERE infohash=?", (infohash,)).fetchone():
+            stored = self.db.execute("SELECT decision FROM torrents WHERE infohash=?", (infohash,)).fetchone()
+            if stored is not None:
+                if stored[0] in WAKE_FROM and self.seen_again is not None:
+                    self.seen_again(infohash)
                 return True
             row = self.db.execute("SELECT attempts, last_attempt, ok FROM seen WHERE infohash=?",
                                   (infohash,)).fetchone()

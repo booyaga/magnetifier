@@ -60,6 +60,7 @@ DOWNLOADS = {
     "poll_interval": 5,              # seconds between looks at Transmission
     "metadata_timeout": 600,         # seconds a magnet may wait for its metadata in Transmission
     "stall_hours": 48,               # a download with no progress for this long is dropped (0 = never)
+    "wake": 2,                       # times a torrent that failed for want of peers is taken again when the DHT shows it again (0 = never)
     "max_active": 0,                 # downloads at once (0 = no limit); the rest wait
     "when_done": "move",             # move: move at once | seed: wait for Transmission to finish seeding
     "seed_hours": 0,                 # with when_done = seed: move anyway after this long (0 = wait)
@@ -287,7 +288,7 @@ def check_section(section: str, values: dict) -> dict:
         for k in ("poll_interval", "metadata_timeout", "extract_timeout"):
             if out[k] <= 0:
                 raise ValueError(f"[downloads] {k} must be above 0")
-        for k in ("stall_hours", "max_active", "seed_hours"):
+        for k in ("stall_hours", "max_active", "seed_hours", "wake"):
             if out[k] < 0:
                 raise ValueError(f"[downloads] {k} must not be negative")
     if section == "hooks" and out["timeout"] <= 0:

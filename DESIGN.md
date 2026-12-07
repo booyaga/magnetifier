@@ -52,10 +52,30 @@ run downstream.
   only turn down what a rule took, never add to it. This replaced the
   `[agent]` section once planned for `rules.toml`.
 - **Script first.** Every capability is a command over the store first
-  (`find`, `label`, `score`, `hook`, `probe-plan`); the page, the hooks and
-  any agent use the same functions. Labels (relevant or irrelevant, per
-  rule) are kept so that a rule or a hook is measured by `score` rather
-  than guessed at.
+  (`find`, `label`, `score`, `hook`, `probe-plan`, `versions`); the page,
+  the hooks and any agent use the same functions. Labels (relevant or
+  irrelevant, per rule) are kept so that a rule or a hook is measured by
+  `score` rather than guessed at.
+- **A re-upload is recognised by its file sizes.** The info dict holds no
+  hash of a whole file, but every torrent seen has its exact file sizes,
+  so the store keeps a hash of those (padding left out) and a match whose
+  sizes were taken already is `reupload`. Sizes that say too little
+  (under 1 MiB, or one size only that is small or a whole number of MiB)
+  are not compared: a wrong `reupload` would hide a find, a missed one
+  only costs a second download. A re-upload stays untried, so it is the
+  fallback when the copy that was taken fails.
+- **A second chance needs a new sighting.** A torrent that failed for want
+  of peers (`nometa`, `stalled`) is taken again only when our crawler
+  meets its hash again, which means someone has it now, and then as a
+  fresh match of its rule (hooks and "ask" decide again), at most `wake`
+  times. Outside feeds and replays wake nothing: a replayed capture says
+  nothing about today.
+- **A rule's version is what decides its matches.** A hash of its
+  matching keys as compiled, with `[defaults]` merged; renaming a rule or
+  changing where its files go makes no new version. Each decision records
+  the version that made it and the store keeps every version's
+  definition, so "what did the old rule match" is a query (`versions`,
+  `find --rule-version`), not a separate database of intents.
 - **Post-processing never retries.** Extraction is one attempt per method
   with a timeout; a corrupt archive is left as it is and reported, never
   looped on.
@@ -80,7 +100,8 @@ run downstream.
   magnet is filtered after `metadataPercentComplete` reaches 1 and a
   metainfo add is paused, filtered, then started. An existing hash answers
   `torrent-duplicate`. `torrent-remove` with `delete-local-data` removes
-  the data too.
+  the data too. This is the protocol before 4.1; 4.1 added a JSON-RPC 2.0
+  one and deprecated this one, which still works (`PLAN.md`, section 0).
 - magnetico (optional feed): one JSON line per torrent on a ZeroMQ PUB
   socket, `{"infoHash","name","files":[{"size","path"}]}`, no info dict.
 
@@ -130,7 +151,8 @@ decisions are above.
 ## Later, when wanted
 
 A downloader of our own (so Transmission becomes one adapter), a
-qBittorrent adapter, notifications, a re-upload fingerprint, peer-count
+qBittorrent adapter, notifications, re-uploads recognised by content
+(the size hash misses single files of a whole number of MiB), peer-count
 rules, BitTorrent v2.
 
 ## What will bite (function, not security)
@@ -148,6 +170,10 @@ rules, BitTorrent v2.
   whole pieces, and a small file that shares a piece with a big one pulls
   part of the big one along (`probe-plan` shows how much). Torrents with
   BEP 47 padding files avoid this.
+- File sizes are not content: different files of exactly the same sizes
+  pass for a re-upload (the note names the copy; Download takes it
+  anyway), and a single ISO padded to whole MiB is never compared, so its
+  re-uploads are downloaded again.
 - Models say yes too easily, and a local model on a small box can take
   minutes per answer. `min_confidence` is the brake, and `[hooks] timeout`
   must be longer than the model hook's own `timeout`.

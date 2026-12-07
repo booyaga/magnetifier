@@ -66,8 +66,9 @@ written down in `DESIGN.md`, not by accident.
   engine reloads it; the command line reads it. Unknown keys are refused so
   that a typo cannot be silently ignored.
 - **Script first.** Every capability works without a model and is a
-  command first (`find`, `label`, `score`, `hook`, `probe-plan` and the
-  ones before them), with JSON out where a script reads it. The page, the
+  command first (`find`, `label`, `score`, `hook`, `probe-plan`,
+  `versions` and the ones before them), with JSON out where a script reads
+  it. The page, the
   hooks and any agent or MCP server call those commands or the same
   functions; none of them holds logic of its own, writes the store or talks
   to Transmission directly. A model never owns state: it proposes, and
@@ -82,11 +83,15 @@ written down in `DESIGN.md`, not by accident.
   sets `history_days` (which drops old untried torrents, never tried or
   labelled ones), the store forgets nothing. A torrent tried under one rule
   is never taken by another unless the user resets the tried flags on
-  purpose, and the reset warns about re-downloads.
+  purpose, and the reset warns about re-downloads. The same files under
+  another name are not taken twice either (`reupload`). Rule versions are
+  kept, so what an old rule matched can still be asked.
 - **Nothing retries forever.** Extraction is one attempt per method with a
   timeout; a corrupt archive is reported and left alone. Metadata fetches
-  have a bounded number of tries. If something can get stuck, it needs a
-  timeout and a decision, not a loop.
+  have a bounded number of tries, and a download that failed for want of
+  peers gets at most `wake` second chances, each only when the crawler sees
+  its hash again. If something can get stuck, it needs a timeout and a
+  decision, not a loop.
 - **The shipped blacklist stays overdone.** Random DHT traffic is not safe
   for work. The default must make a test run safe; the user trims it.
   Blocked torrents are never shown by name.
