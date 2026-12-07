@@ -31,8 +31,15 @@ ZMQ = "tcp://127.0.0.1:5556"
 MASK = "••••••••"
 H = lambda s: "0" * 38 + s  # noqa: E731
 
-EXPECT_DECISIONS = {"finished": 4, "blocked": 1, "log": 1, "dismissed": 1, "none": 4}
-EXPECT_POST = {"01": (1, 0), "02": (4, 1), "03": (4, 0), "08": (1, 0)}   # suffix -> (files moved, archives extracted)
+EXPECT_DECISIONS = {"finished": 3, "rejected": 1, "blocked": 1, "log": 1, "dismissed": 1, "none": 4}
+EXPECT_POST = {"01": (1, 0), "02": (4, 1), "03": (4, 0)}   # suffix -> (files moved, archives extracted)
+# An after_download hook that says no to the Debian download (08): it is removed with its data.
+NO_DEBIAN = """import json, sys
+d = json.load(sys.stdin)
+if "debian" in d["torrent"]["name"].lower():
+    print(json.dumps({"note": "e2e says no to debian"}))
+    sys.exit(10)
+"""
 
 failures = []
 
@@ -48,6 +55,7 @@ def api(path, body=None):
     data = None
     if body is not None:
         req.add_header("Content-Type", "application/json")
+        req.add_header("X-Magnetifier", "1")
         data = json.dumps(body).encode("utf-8")
     try:
         with urllib.request.urlopen(req, data=data, timeout=10) as r:
@@ -67,6 +75,12 @@ def wait_for(url, tries=60):
 
 
 def main() -> int:
+    try:
+        import zmq  # noqa: F401
+    except ImportError:
+        print(f"e2e: the fake feed needs pyzmq, which {PY} does not have: pip install -r requirements.txt",
+              file=sys.stderr)
+        return 2
     tmp = ROOT / ".tmp" / "e2e"
     if tmp.exists():
         shutil.rmtree(tmp)
@@ -85,6 +99,9 @@ def main() -> int:
     for r in cfg.raw_rules:
         if r["name"] == "photo-packs":
             r["ask"] = True
+    (tmp / "hooks").mkdir()
+    (tmp / "hooks" / "no-debian.py").write_text(NO_DEBIAN, encoding="utf-8")
+    cfg.hooks["after_download"] = ["python", "hooks/no-debian.py"]
     config.save_config(cfg)
 
     procs = []
@@ -167,9 +184,9 @@ def main() -> int:
         check("poll_interval = 2" in cfg.path.read_text(encoding="utf-8"), "settings written to the file")
         code, r = api("/api/settings", {"section": "downloads", "values": {"when_done": "later"}})
         check(code == 400, f"bad setting rejected with 400 ({code})")
-        code, r = api("/api/settings", {"section": "transmission", "values": {"password": MASK, "user": "tor"}})
+        code, r = api("/api/settings", {"section": "transmission", "values": {"password": MASK, "user": "rpcuser"}})
         text = cfg.path.read_text(encoding="utf-8")
-        check(code == 200 and 'password = "hunter2"' in text and 'user = "tor"' in text, "masked password kept when the section is saved")
+        check(code == 200 and 'password = "hunter2"' in text and 'user = "rpcuser"' in text, "masked password kept when the section is saved")
         api("/api/settings", {"section": "downloads", "values": {"poll_interval": "1", "on_collision": "rename"}})
 
         _, hp = api("/api/history/preview")
@@ -199,26 +216,31 @@ def main() -> int:
         deadline = time.time() + 40
         while time.time() < deadline:
             _, d = api("/api/downloads")
-            if len(d["finished"]) >= 4:
+            _, rej = api("/api/torrent/" + H("08"))
+            if len(d["finished"]) >= 3 and rej["decision"] == "rejected":
                 break
             time.sleep(1)
         fin = {f["infohash"][-2:]: f for f in d["finished"]}
-        check(sorted(fin) == ["01", "02", "03", "08"], f"finished: {sorted(fin)}")
+        check(sorted(fin) == ["01", "02", "03"], f"finished: {sorted(fin)}")
         for suffix, (moved, extracted) in EXPECT_POST.items():
             f = fin.get(suffix)
             post = (f or {}).get("post") or {}
             check(bool(f) and f["decision"] == "finished" and post.get("ok") and len(post.get("moved", [])) == moved
-                  and len(post.get("extracted", [])) == extracted and post.get("removed") and post.get("cleaned"),
+                  and len(post.get("extracted", [])) == extracted and post.get("removed") and post.get("cleaned")
+                  and [(h["hook"], h["verdict"]) for h in post.get("hooks", [])] == [("after_download", "yes")],
                   f"…{suffix} post result: {json.dumps(post, ensure_ascii=False)[:160]}")
+        check(rej["decision"] == "rejected" and rej["note"] == "hook: e2e says no to debian" and rej["post"]["removed"],
+              f"the after_download hook rejected 08: {rej['decision']} {rej['note']!r}")
         _, s = api("/api/status")
-        check(s["active"] == 0 and s["post_pending"] == 0 and s["counts"].get("finished") == 4, f"status at the end: active={s['active']} post_pending={s['post_pending']} counts={s['counts']}")
+        check(s["active"] == 0 and s["post_pending"] == 0 and s["counts"].get("finished") == 3, f"status at the end: active={s['active']} post_pending={s['post_pending']} counts={s['counts']}")
 
         print("\n== files on disk ==")
-        for p in (iso_dir / "ubuntu-24.04.1-desktop-amd64.iso", iso_dir / "debian-12.8.0-amd64-netinst.iso",
+        for p in (iso_dir / "ubuntu-24.04.1-desktop-amd64.iso",
                   dest / "DOOM1.WAD", dest / "README.TXT", dest / "DOOM.EXE", zips / "doom19s" / "doom19s.txt",
                   dest / "001.jpg", dest / "002.jpg", dest / "003.JPG", dest / "004.png"):
             check(p.is_file(), f"{p.relative_to(tmp)} is there")
-        for p in (zips / "doom19s.zip", dest / "DOOM Shareware v1.9", dest / "Nature Wallpapers 4K Pack [2024]"):
+        for p in (zips / "doom19s.zip", dest / "DOOM Shareware v1.9", dest / "Nature Wallpapers 4K Pack [2024]",
+                  iso_dir / "debian-12.8.0-amd64-netinst.iso"):
             check(not p.exists(), f"{p.relative_to(tmp)} is not there")
         # exact-case listing: on Windows dest/readme.txt would "exist" through DOOM's README.TXT
         check("readme.txt" not in {p.name for p in dest.iterdir()}, "the unwanted readme.txt of the photo pack was not moved")

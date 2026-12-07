@@ -19,6 +19,7 @@
 [magnetifier]
 db = "magnetifier.sqlite3"
 web = "0.0.0.0:5190"
+web_hosts = []
 log = ""
 log_all = false
 commit_every = 2.0
@@ -63,6 +64,17 @@ extract_into_folder = true
 extract_timeout = 1800
 delete_archives = true
 on_collision = "rename"
+
+# Your own programs, with JSON on stdin; the exit code is the verdict: 0 yes, 10 no, 20 ask.
+# A rule may set before_download / after_download / after_move itself ([] = none for it).
+[hooks]
+before_download = []
+after_download = []
+after_move = []
+timeout = 120
+on_error = "ask"
+dry_run = false
+pass_env = []
 
 # The global blacklist: any hit rejects the torrent before the rules see it.
 [blacklist]

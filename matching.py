@@ -225,6 +225,7 @@ RULE_KEY_ORDER = [
     "ext_allow", "ext_deny", "min_allowed_share", "size_min", "size_max",
     "file_size_min", "file_size_max", "max_files", "files_need_keywords", "files_use_blacklist",
     "label", "destination", "move", "keep_structure", "extract", "routes",
+    "before_download", "after_download", "after_move",
 ]
 RULE_KEYS = set(RULE_KEY_ORDER)
 LIST_KEYS = {"require_any", "require_all", "exclude", "ext_allow", "ext_deny"}
@@ -262,6 +263,9 @@ class Rule:
     routes: list[dict] = field(default_factory=list)   # [{"types": [...], "dir": "..."}]
     enabled: bool = True
     ask: bool = False                  # "ask me first": matches wait in the queue for a click
+    before_download: list[str] | None = None   # hooks of the rule's own (None = [hooks]; [] = none)
+    after_download: list[str] | None = None
+    after_move: list[str] | None = None
 
 
 def _ext_list(values) -> list[str]:
@@ -362,6 +366,15 @@ def compile_rule(raw: dict, defaults: dict | None = None) -> Rule:
         except ValueError:
             raise ValueError(f"rule {name!r}: bad {key} {v!r}") from None
 
+    def argv(key):
+        v = merged.get(key)
+        if v is None:
+            return None
+        if isinstance(v, str) or not isinstance(v, list):
+            raise ValueError(f'rule {name!r}: {key} must be a list with one item per argument, '
+                             f'like ["python", "hooks/echo.py"]')
+        return [str(x) for x in v if str(x) != ""]
+
     max_files = merged.get("max_files")
     try:
         max_files = int(max_files) if max_files not in (None, "", 0, "0") else None
@@ -395,6 +408,9 @@ def compile_rule(raw: dict, defaults: dict | None = None) -> Rule:
         routes=clean_routes(merged.get("routes")),
         enabled=_bool(merged.get("enabled", True)),
         ask=_bool(merged.get("ask", False)),
+        before_download=argv("before_download"),
+        after_download=argv("after_download"),
+        after_move=argv("after_move"),
     )
     if not (rule.require_any or rule.require_all or rule.regex or rule.ext_allow):
         raise ValueError(f"rule {name!r} would match everything: give it require_any, "
@@ -481,6 +497,7 @@ def check_files(rule: Rule, files: list[tuple[str, int]], blacklist: Blacklist |
 class Match:
     rule: Rule
     files: FileCheck | None    # None when the file list was unknown (bare magnet)
+    only: frozenset[str] | None = None   # a hook narrowed the selection to these paths (torrent.files names)
 
 
 def keyword_check(rule: Rule, torrent: Torrent) -> str:

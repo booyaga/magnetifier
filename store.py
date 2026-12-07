@@ -1,5 +1,6 @@
 """The store: one SQLite file with every torrent seen, its decision and its
-"tried" flag, plus the crawler's bookkeeping of hashes it has attempted."""
+"tried" flag, the crawler's bookkeeping of hashes it has attempted, and the
+user's labels (this torrent is relevant, or not, to that rule)."""
 from __future__ import annotations
 
 import json
@@ -9,16 +10,17 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Iterator
 
-from matching import Torrent
+from matching import Torrent, extension, normalize
 
 # Decisions. none/log/dry/blocked leave the torrent untried: a new rule may
 # take it later. Everything else counts as tried.
 ACTIVE = {"pending", "download", "done"}           # in Transmission, watched by the pusher
 IN_TRANSMISSION = ACTIVE | {"dup"}
 UNTRIED = {"none", "log", "dry", "blocked"}
-ALL_DECISIONS = ["none", "blocked", "log", "dry", "queued", "waiting", "pending", "download", "done",
+ALL_DECISIONS = ["none", "blocked", "log", "dry", "judging", "queued", "waiting", "pending", "download", "done",
                  "finished", "post-failed", "stalled", "dup", "rejected", "nometa", "gone", "error",
                  "dismissed"]
+LABELS = ("relevant", "irrelevant")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS torrents (
@@ -47,6 +49,14 @@ CREATE TABLE IF NOT EXISTS seen (
     ok           INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS labels (
+    infohash TEXT NOT NULL,
+    rule     TEXT NOT NULL DEFAULT '',
+    label    TEXT NOT NULL,
+    note     TEXT,
+    at       INTEGER NOT NULL,
+    PRIMARY KEY (infohash, rule)
+);
 """
 # Created after _migrate(), so a database from an older version gets its new columns first.
 INDEXES = """
@@ -159,7 +169,8 @@ class Store:
         if days <= 0:
             return 0
         cutoff = int(time.time()) - days * 86400
-        cur = self.db.execute("DELETE FROM torrents WHERE tried=0 AND seen_at < ?", (cutoff,))
+        cur = self.db.execute("DELETE FROM torrents WHERE tried=0 AND seen_at < ?"
+                              " AND infohash NOT IN (SELECT infohash FROM labels)", (cutoff,))
         n = cur.rowcount
         self.db.execute("DELETE FROM seen WHERE ok=0 AND COALESCE(last_attempt, first_seen) < ?", (cutoff,))
         self._dirty += 1
@@ -272,6 +283,98 @@ class Store:
         return {"total": total, "untried": untried, "by_decision": dict(rows), "first_seen": first,
                 "last_seen": last, "seen": self.seen_stats(),
                 "db_bytes": Path(self.path).stat().st_size if Path(self.path).exists() else 0}
+
+    # -- labels: the user's own judgement, to score rules and hooks against --------
+
+    def set_label(self, infohash: str, label: str | None, rule: str = "", note: str | None = None) -> None:
+        """Marks a stored torrent relevant or irrelevant to a rule ("" = in general);
+        None, "" or "clear" removes the label."""
+        if self.db.execute("SELECT 1 FROM torrents WHERE infohash=?", (infohash,)).fetchone() is None:
+            raise KeyError("unknown torrent")
+        if label in (None, "", "clear"):
+            self.db.execute("DELETE FROM labels WHERE infohash=? AND rule=?", (infohash, rule or ""))
+        elif label not in LABELS:
+            raise ValueError(f"a label is {' or '.join(LABELS)}, not {label!r}")
+        else:
+            self.db.execute("INSERT INTO labels(infohash, rule, label, note, at) VALUES (?,?,?,?,?)"
+                            " ON CONFLICT(infohash, rule) DO UPDATE SET label=excluded.label,"
+                            " note=excluded.note, at=excluded.at",
+                            (infohash, rule or "", label, note, int(time.time())))
+        self._dirty += 1
+
+    def labels(self, infohash: str | None = None, rule: str | None = None) -> list[dict]:
+        where, params = [], []
+        if infohash is not None:
+            where.append("infohash=?")
+            params.append(infohash)
+        if rule is not None:
+            where.append("rule=?")
+            params.append(rule)
+        sql = "SELECT infohash, rule, label, note, at FROM labels"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        return [dict(zip(("infohash", "rule", "label", "note", "at"), r))
+                for r in self.db.execute(sql + " ORDER BY at, infohash, rule", params)]
+
+    # -- find: the store as a search engine for scripts -------------------------------
+
+    def find(self, words: Iterable[str] = (), in_files: bool = False, rule: str | None = None,
+             decision: str | None = None, label: str | None = None, label_rule: str | None = None,
+             types: Iterable[str] = (), size_min: int | None = None, size_max: int | None = None,
+             since: int | None = None, limit: int = 50) -> list[dict]:
+        """Newest first. Every word must occur in the name (or, with in_files, in
+        the name or a file path), compared after NFKC + casefold. types keeps
+        torrents with at least one file of those extensions. label is relevant,
+        irrelevant or any. Blocked torrents are never returned."""
+        words = [normalize(w) for w in words if w.strip()]
+        types = [normalize(t).lstrip(".") for t in types if t.strip()]
+        where, params = ["decision != 'blocked'"], []
+        for w in words:                     # SQLite's lower() folds ASCII only: a coarse filter, refined below
+            if w.isascii():
+                where.append("(instr(lower(name), ?) > 0" + (" OR instr(lower(files), ?) > 0)" if in_files else ")"))
+                params += [w, w] if in_files else [w]
+        for col, val in (("rule", rule), ("decision", decision)):
+            if val:
+                where.append(f"{col}=?")
+                params.append(val)
+        if label:
+            sub = "SELECT infohash FROM labels WHERE 1=1"
+            if label != "any":
+                sub += " AND label=?"
+                params.append(label)
+            if label_rule is not None:
+                sub += " AND rule=?"
+                params.append(label_rule)
+            where.append(f"infohash IN ({sub})")
+        if size_min is not None:
+            where.append("size >= ?")
+            params.append(size_min)
+        if size_max is not None:
+            where.append("size <= ?")
+            params.append(size_max)
+        if since is not None:
+            where.append("seen_at >= ?")
+            params.append(since)
+        sql = (f"SELECT {_ROW_SQL}, files FROM torrents WHERE " + " AND ".join(where) +
+               " ORDER BY seen_at DESC, rowid DESC")
+        out = []
+        for row in self.db.execute(sql, params):
+            d = dict(zip(ROW_FIELDS, row[:-1]))
+            files = [(p, int(s)) for p, s in json.loads(row[-1])]
+            name = normalize(d["name"])
+            hay = [name] + ([normalize(p) for p, _ in files] if in_files else [])
+            if any(not any(w in h for h in hay) for w in words):
+                continue
+            if types and not any(extension(p) in types for p, _ in files):
+                continue
+            d["tried"] = bool(d["tried"])
+            d["post"] = json.loads(d["post"]) if d.get("post") else None
+            out.append(d)
+            if len(out) >= limit:
+                break
+        for d in out:
+            d["labels"] = [{k: x[k] for k in ("rule", "label", "note")} for x in self.labels(d["infohash"])]
+        return out
 
     def meta_get(self, key: str) -> str | None:
         row = self.db.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()

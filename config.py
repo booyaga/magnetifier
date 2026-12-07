@@ -26,6 +26,7 @@ from matching import (BOOL_KEYS, LIST_KEYS, RULE_KEY_ORDER, RULE_KEYS, SIZE_KEYS
 MAGNETIFIER = {
     "db": "magnetifier.sqlite3",     # every torrent seen, with the decision taken
     "web": "0.0.0.0:5190",           # the page; "" turns it off
+    "web_hosts": [],                 # more names the page answers to (IPs, localhost and this machine's name always work)
     "log": "",                       # JSON lines always go to stdout; a file keeps them too
     "log_all": False,                # also log torrents that match nothing
     "commit_every": 2.0,             # seconds between SQLite commits
@@ -73,6 +74,16 @@ DOWNLOADS = {
     "on_collision": "rename",        # rename | skip | overwrite when the target exists
 }
 
+HOOKS = {
+    "before_download": [],           # a program and its arguments, one list item each; [] = none
+    "after_download": [],            # runs when the wanted files are complete, before they move
+    "after_move": [],                # runs after the files moved; logged only
+    "timeout": 120,                  # seconds per call; then the hook and what it started are stopped
+    "on_error": "ask",               # a crash, a timeout or another exit code means: ask | skip | allow
+    "dry_run": False,                # log what the hooks say, then go ahead as if they said yes
+    "pass_env": [],                  # environment variables hooks get besides a minimal set (a model's key)
+}
+
 BLACKLIST_DEFAULTS = {
     "enabled": True,
     "scope": "both",                 # name | files | both
@@ -82,13 +93,15 @@ BLACKLIST_DEFAULTS = {
 }
 
 SECTIONS = {"magnetifier": MAGNETIFIER, "crawler": CRAWLER, "transmission": TRANSMISSION,
-            "downloads": DOWNLOADS, "blacklist": BLACKLIST_DEFAULTS}
+            "downloads": DOWNLOADS, "hooks": HOOKS, "blacklist": BLACKLIST_DEFAULTS}
 CHOICES = {
     ("downloads", "when_done"): ("move", "seed"),
     ("downloads", "move"): ("by_type", "all", "none"),
     ("downloads", "on_collision"): ("rename", "skip", "overwrite"),
+    ("hooks", "on_error"): ("ask", "skip", "allow"),
     ("blacklist", "scope"): ("name", "files", "both"),
 }
+ARGV_KEYS = {"before_download", "after_download", "after_move"}     # in [hooks] and in a rule
 
 # The shipped global blacklist: people, ages, adult and abuse terms in several
 # languages, on purpose far too broad, so that test runs stay safe for work.
@@ -192,6 +205,7 @@ class Config:
     rules: list[Rule] = field(default_factory=list)
     bl: Blacklist = field(default_factory=Blacklist)
     mtime: float = 0.0
+    hooks: dict = field(default_factory=lambda: dict(HOOKS))
 
     @property
     def rules_by_name(self) -> dict[str, Rule]:
@@ -233,6 +247,8 @@ def _coerce(section: str, key: str, value, default):
     if isinstance(default, list):
         if key == "routes":
             return clean_routes(value)
+        if section == "hooks" and key in ARGV_KEYS:
+            return argv_list(value, where)
         if isinstance(value, str):
             value = re.split(r"[\n,]" if key == "bootstrap" else r"\n", value)
         if not isinstance(value, list):
@@ -241,6 +257,16 @@ def _coerce(section: str, key: str, value, default):
     if value is None:
         return ""
     return str(value)
+
+
+def argv_list(value, where: str) -> list[str]:
+    """A hook's command: a list with one item per argument. A single string is
+    refused rather than split, because splitting needs quoting rules."""
+    if value is None:
+        return []
+    if isinstance(value, str) or not isinstance(value, list):
+        raise ValueError(f'{where} must be a list with one item per argument, like ["python", "hooks/echo.py"]')
+    return [str(x) for x in value if str(x) != ""]
 
 
 def check_section(section: str, values: dict) -> dict:
@@ -264,6 +290,8 @@ def check_section(section: str, values: dict) -> dict:
         for k in ("stall_hours", "max_active", "seed_hours"):
             if out[k] < 0:
                 raise ValueError(f"[downloads] {k} must not be negative")
+    if section == "hooks" and out["timeout"] <= 0:
+        raise ValueError("[hooks] timeout must be above 0")
     if section == "crawler":
         for k in ("max_rps", "fetch_concurrency", "fetch_timeout", "fetch_peers", "max_fetch_queue"):
             if out[k] <= 0:
@@ -291,7 +319,7 @@ def load_config(path: str | Path) -> Config:
     bl = compile_blacklist(sections["blacklist"])
     return Config(path, sections["magnetifier"], sections["crawler"], sections["transmission"],
                   sections["downloads"], sections["blacklist"], defaults, raw_rules, rules, bl,
-                  os.stat(path).st_mtime)
+                  os.stat(path).st_mtime, hooks=sections["hooks"])
 
 
 def clean_rule(raw: dict) -> dict:
@@ -334,6 +362,9 @@ def clean_rule(raw: dict) -> dict:
             routes = clean_routes(v)
             if routes:
                 out[k] = routes
+        elif k in ARGV_KEYS:
+            if v is not None:                   # an explicit [] switches the global hook off for this rule
+                out[k] = argv_list(v, f"rule {raw.get('name', '?')!r}: {k}")
         else:
             if v not in (None, ""):
                 out[k] = str(v)
@@ -376,6 +407,8 @@ SECTION_HELP = {
     "crawler": "# Our own DHT crawler. source adds an outside feed (magnetico zmq://, jsonl:FILE, sqlite:FILE).",
     "transmission": "# staging_dir is where Transmission downloads; staging_dir_local the same folder as this program sees it.",
     "downloads": "# Timers, limits and what happens to the files when a download is done.",
+    "hooks": ("# Your own programs, with JSON on stdin; the exit code is the verdict: 0 yes, 10 no, 20 ask.\n"
+              "# A rule may set before_download / after_download / after_move itself ([] = none for it)."),
     "blacklist": "# The global blacklist: any hit rejects the torrent before the rules see it.",
 }
 
@@ -417,6 +450,6 @@ def new_config(path: str | Path) -> Config:
     sections = {name: dict(defaults) for name, defaults in SECTIONS.items()}
     sections["blacklist"] = default_blacklist()
     cfg = Config(Path(path), sections["magnetifier"], sections["crawler"], sections["transmission"],
-                 sections["downloads"], sections["blacklist"], {}, [])
+                 sections["downloads"], sections["blacklist"], {}, [], hooks=sections["hooks"])
     cfg.bl = compile_blacklist(cfg.blacklist)
     return cfg

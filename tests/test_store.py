@@ -113,6 +113,69 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(self.s.db.execute("SELECT attempts FROM seen WHERE infohash=?", ("a" * 40,)).fetchone()[0], 2)
 
 
+def ids(rows) -> list[int]:
+    return [int(r["infohash"], 16) for r in rows]
+
+
+class LabelAndFindTests(unittest.TestCase):
+    def setUp(self):
+        self.s = Store(":memory:")
+        self.addCleanup(self.s.close)
+        for n, name, files, rule, decision in [
+                (1, "Doom 1.666 Shareware", [("DOOM1.WAD", 4_000_000), ("README.TXT", 2000)], "doom", "finished"),
+                (2, "Debian 12 netinst", [("debian-12.iso", 600_000_000)], None, "none"),
+                (3, "Ubuntu 24.04 Desktop", [("ubuntu.iso", 6_000_000_000)], "iso", "download"),
+                (4, "Blocked Thing", [("x.iso", 1)], None, "blocked"),
+                (5, "ÆØÅ Ölbilder", [("bilder/Öl.JPG", 10)], None, "none")]:
+            self.s.insert(T(n, name, files), rule, decision)
+            self.s.db.execute("UPDATE torrents SET seen_at=? WHERE infohash=?", (1000 + n, T(n).infohash))
+
+    def test_labels(self):
+        h = T(1).infohash
+        self.s.set_label(h, "relevant", "doom", "the real thing")
+        self.s.set_label(h, "irrelevant", "doom")               # replaces the first
+        self.s.set_label(h, "relevant", "")                     # a general one beside it
+        self.assertEqual([(x["rule"], x["label"], x["note"]) for x in self.s.labels(h)],
+                         [("", "relevant", None), ("doom", "irrelevant", None)])
+        self.s.set_label(h, "clear", "doom")
+        self.assertEqual([x["rule"] for x in self.s.labels(h)], [""])
+        self.assertEqual(self.s.labels(rule="doom"), [])
+        with self.assertRaises(ValueError):
+            self.s.set_label(h, "maybe")
+        with self.assertRaises(KeyError):
+            self.s.set_label("f" * 40, "relevant")
+
+    def test_labelled_torrents_survive_pruning(self):
+        self.s.set_label(T(2).infohash, "relevant", "iso")
+        self.s.db.execute("UPDATE torrents SET seen_at=0")
+        self.assertEqual(self.s.prune(1), 2, "the untried 4 and 5 go, the labelled 2 stays")
+        self.assertIsNotNone(self.s.get(T(2).infohash))
+
+    def test_find(self):
+        f = self.s.find
+        self.assertEqual(ids(f()), [5, 3, 2, 1], "newest first, never the blocked one")
+        self.assertEqual(ids(f(["DOOM", "666"])), [1])
+        self.assertEqual(ids(f(["wad"])), [])
+        self.assertEqual(ids(f(["wad"], in_files=True)), [1])
+        self.assertEqual(ids(f(["ölbilder"])), [5], "case folding beyond ASCII")
+        self.assertEqual(ids(f(["æøå"])), [5])
+        self.assertEqual(ids(f(["blocked"])), [])
+        self.assertEqual(ids(f(types=["iso"])), [3, 2])
+        self.assertEqual(ids(f(types=[".JPG"])), [5])
+        self.assertEqual(ids(f(rule="doom")), [1])
+        self.assertEqual(ids(f(decision="download")), [3])
+        self.assertEqual(ids(f(size_min=1_000_000_000)), [3])
+        self.assertEqual(ids(f(size_max=10_000)), [5])
+        self.assertEqual(ids(f(since=1003)), [5, 3])
+        self.assertEqual(ids(f(limit=2)), [5, 3])
+        self.s.set_label(T(2).infohash, "relevant", "iso", "a miss")
+        self.assertEqual(ids(f(label="relevant")), [2])
+        self.assertEqual(ids(f(label="any")), [2])
+        self.assertEqual(ids(f(label="irrelevant")), [])
+        self.assertEqual(ids(f(label="relevant", label_rule="doom")), [])
+        self.assertEqual(f(label="any")[0]["labels"], [{"rule": "iso", "label": "relevant", "note": "a miss"}])
+
+
 class FileStoreTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

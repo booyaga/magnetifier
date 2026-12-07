@@ -46,12 +46,16 @@ class WebBase(unittest.TestCase):
         self.addCleanup(self.server.shutdown)
         self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
 
-    def api(self, path, body=None):
+    def api(self, path, body=None, headers=None, marker=True):
         req = urllib.request.Request(self.base + path, method="POST" if body is not None else "GET")
         data = None
         if body is not None:
             req.add_header("Content-Type", "application/json")
+            if marker:
+                req.add_header("X-Magnetifier", "1")
             data = json.dumps(body).encode("utf-8")
+        for k, v in (headers or {}).items():
+            req.add_header(k, v)
         try:
             with urllib.request.urlopen(req, data=data, timeout=10) as r:
                 return r.status, json.loads(r.read().decode("utf-8"))
@@ -114,11 +118,11 @@ class ApiTests(WebBase):
         self.assertIn("poll_interval = 2", self.cfg.path.read_text(encoding="utf-8"))
         code, s = self.api("/api/settings", {"section": "downloads", "values": {"when_done": "later"}})
         self.assertEqual(code, 400)
-        code, s = self.api("/api/settings", {"section": "transmission", "values": {"password": webui.MASK, "user": "tor"}})
+        code, s = self.api("/api/settings", {"section": "transmission", "values": {"password": webui.MASK, "user": "rpcuser"}})
         self.assertEqual(code, 200)
         text = self.cfg.path.read_text(encoding="utf-8")
         self.assertIn('password = "secret"', text)
-        self.assertIn('user = "tor"', text)
+        self.assertIn('user = "rpcuser"', text)
         code, s = self.api("/api/settings", {"section": "transmission", "values": {"password": "new"}})
         self.assertIn('password = "new"', self.cfg.path.read_text(encoding="utf-8"))
         code, s = self.api("/api/settings", {"section": "nope", "values": {}})
@@ -189,6 +193,20 @@ class ApiTests(WebBase):
         self.assertEqual((code, r), (200, {"decision": "pending"}))
         self.assertEqual(self.e.store.get(H("07")).rule, "manual")
 
+    def test_labels(self):
+        code, r = self.api("/api/torrent/" + self.iso.infohash + "/label", {"label": "relevant"})
+        self.assertEqual((code, r["labels"]), (200, [{"rule": "linux-iso", "label": "relevant", "note": None}]))
+        self.assertEqual(self.api("/api/torrent/" + self.iso.infohash)[1]["labels"][0]["label"], "relevant")
+        code, r = self.api("/api/torrent/" + H("07") + "/label", {"label": "relevant", "rule": "linux-iso", "note": "a miss"})
+        self.assertEqual(code, 200)
+        code, t = self.api("/api/rules/test", {"rule": {"name": "linux-iso", "require_any": ["ubuntu"], "ext_allow": ["iso"]}})
+        self.assertEqual((t["labels"]["relevant"], t["labels"]["relevant_taken"], t["labels"]["recall"]), (2, 1, 0.5))
+        self.assertEqual([m["hash"] for m in t["labels"]["missed"]], [H("07")])
+        self.assertEqual(self.api("/api/torrent/" + self.iso.infohash + "/label", {"label": "maybe"})[0], 400)
+        self.assertEqual(self.api("/api/torrent/" + "e" * 40 + "/label", {"label": "relevant"})[0], 404)
+        code, r = self.api("/api/torrent/" + self.iso.infohash + "/label", {"label": "clear"})
+        self.assertEqual(r["labels"], [])
+
     def test_downloads(self):
         code, d = self.api("/api/downloads")
         self.assertEqual(code, 200)
@@ -218,6 +236,54 @@ class ApiTests(WebBase):
         self.assertEqual(self.api("/nope")[0], 404)
         self.assertEqual(self.api("/api/nope")[0], 404)
         self.assertEqual(self.api("/api/nope", {})[0], 404)
+
+
+class GuardTests(WebBase):
+    """Other web pages open in a browser must not be able to use the API."""
+
+    def test_a_post_needs_the_marker_header(self):
+        code, r = self.api("/api/queue/" + H("07") + "/dismiss", {}, marker=False)
+        self.assertEqual(code, 403)
+        self.assertIn("X-Magnetifier", r["error"])
+        self.assertEqual(self.e.store.get(H("07")).decision, "none", "nothing happened")
+        self.assertEqual(self.api("/api/status")[0], 200, "a GET needs no header")
+
+    def test_a_post_from_another_origin_is_refused(self):
+        for origin in ("http://evil.example", "null", "http://127.0.0.1:1"):
+            code, r = self.api("/api/queue/" + H("07") + "/dismiss", {}, headers={"Origin": origin})
+            self.assertEqual(code, 403, origin)
+        self.assertEqual(self.e.store.get(H("07")).decision, "none")
+        code, r = self.api("/api/queue/" + H("07") + "/dismiss", {}, headers={"Origin": self.base})
+        self.assertEqual((code, r), (200, {"decision": "dismissed"}))
+
+    def test_unknown_host_names_are_refused(self):
+        port = self.server.server_address[1]
+        for host in (f"rebound.example:{port}", "rebound.example"):
+            code, r = self.api("/api/status", headers={"Host": host})
+            self.assertEqual(code, 403, host)
+            self.assertIn("web_hosts", r["error"])
+            self.assertEqual(self.api("/", headers={"Host": host})[0], 403, "the page itself too")
+        for host in (f"localhost:{port}", f"[::1]:{port}", f"192.168.1.20:{port}", "127.0.0.1", "app.localhost"):
+            self.assertEqual(self.api("/api/status", headers={"Host": host})[0], 200, host)
+        self.e.cfg.magnetifier["web_hosts"] = ["Box.Home.Arpa."]
+        self.assertEqual(self.api("/api/status", headers={"Host": f"box.home.arpa:{port}"})[0], 200)
+        self.assertEqual(self.api("/api/status", headers={"Host": "rebound.example"})[0], 403)
+        self.e.cfg.magnetifier["web_hosts"] = ["*"]
+        self.assertEqual(self.api("/api/status", headers={"Host": "rebound.example"})[0], 200)
+
+    def test_host_names(self):
+        self.assertEqual(webui.host_name("Example.COM:5190"), "example.com")
+        self.assertEqual(webui.host_name("[::1]:5190"), "::1")
+        self.assertEqual(webui.host_name("fe80::1"), "fe80::1")
+        self.assertEqual(webui.host_name("box."), "box")
+        self.assertTrue(webui.host_allowed(None))
+        self.assertTrue(webui.host_allowed(webui.socket.gethostname() + ":80"))
+        self.assertFalse(webui.host_allowed("localhost.example.com"))
+
+    def test_the_page_may_not_be_framed(self):
+        with urllib.request.urlopen(self.base + "/", timeout=10) as r:
+            self.assertEqual(r.headers["X-Frame-Options"], "DENY")
+            self.assertIn("frame-ancestors 'none'", r.headers["Content-Security-Policy"])
 
 
 class DryApiTests(WebBase):

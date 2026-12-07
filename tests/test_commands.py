@@ -1,0 +1,82 @@
+"""The command line as scripts use it: find, label, score (and hook and
+probe-plan in their own test files)."""
+import contextlib
+import io
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import magnetifier as mg  # noqa: E402
+from fakes import make_config  # noqa: E402
+from matching import Torrent  # noqa: E402
+from store import Store  # noqa: E402
+
+ISO_RULE = {"name": "linux-iso", "require_any": ["ubuntu", "debian"], "exclude": ["beta"], "ext_allow": ["iso"]}
+
+
+def T(n: int, name: str, files) -> Torrent:
+    return Torrent(f"{n:040x}", name, files)
+
+
+class CommandBase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+        self.cfg = make_config(self.dir, [ISO_RULE])
+        self.db = str(self.dir / "s.sqlite3")
+        s = Store(self.db)
+        s.insert(T(1, "debian-12.8.0-amd64-netinst.iso", [("debian-12.8.0-amd64-netinst.iso", 600_000_000)]),
+                 "linux-iso", "finished")
+        s.insert(T(2, "Fedora 40 Workstation", [("Fedora-40.iso", 2_000_000_000)]), None, "none")
+        s.insert(T(3, "Ubuntu wallpapers as an iso", [("walls.iso", 50_000_000)]), "linux-iso", "finished")
+        s.insert(T(4, "naked", [("x.iso", 1)]), None, "blocked")
+        s.close()
+
+    def run_cmd(self, *argv) -> tuple[int, list[dict], str]:
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = mg.main(["-c", str(self.cfg.path), "--db", self.db, *argv])
+        lines = [json.loads(x) for x in out.getvalue().splitlines() if x.strip()]
+        return code, lines, err.getvalue()
+
+
+class FindLabelScoreTests(CommandBase):
+    def test_find(self):
+        code, rows, err = self.run_cmd("find", "iso")
+        self.assertEqual(code, 0)
+        self.assertEqual([r["name"] for r in rows], ["Ubuntu wallpapers as an iso", "debian-12.8.0-amd64-netinst.iso"])
+        self.assertTrue(rows[0]["magnet"].startswith("magnet:?xt=urn:btih:" + "0" * 39 + "3"))
+        self.assertIn("2 found", err)
+        code, rows, _ = self.run_cmd("find", "--type", "iso", "--min-size", "1G")
+        self.assertEqual([r["name"] for r in rows], ["Fedora 40 Workstation"])
+        code, rows, _ = self.run_cmd("find", "naked")
+        self.assertEqual((code, rows), (1, []), "blocked names never come out")
+
+    def test_label_and_score(self):
+        h = lambda n: f"{n:040x}"  # noqa: E731
+        self.assertEqual(self.run_cmd("label", h(1), "relevant")[0], 0)              # the rule that took it
+        self.assertEqual(self.run_cmd("label", h(2), "relevant", "--rule", "linux-iso", "--note", "Fedora counts")[0], 0)
+        self.assertEqual(self.run_cmd("label", h(3), "irrelevant")[0], 0)
+        self.assertEqual(self.run_cmd("label", "f" * 40, "relevant")[0], 2)
+        code, rows, _ = self.run_cmd("find", "--label", "relevant", "--label-rule", "linux-iso")
+        self.assertEqual([r["name"] for r in rows], ["Fedora 40 Workstation", "debian-12.8.0-amd64-netinst.iso"])
+        code, rows, _ = self.run_cmd("score")
+        s = rows[0]
+        self.assertEqual((s["rule"], s["relevant"], s["relevant_taken"], s["irrelevant"], s["irrelevant_taken"]),
+                         ("linux-iso", 2, 1, 1, 1))
+        self.assertEqual((s["precision"], s["recall"]), (0.5, 0.5))
+        self.assertEqual([(m["name"], m["reason"], m["note"]) for m in s["missed"]],
+                         [("Fedora 40 Workstation", "none of require_any present", "Fedora counts")])
+        self.assertEqual([m["name"] for m in s["wrongly_taken"]], ["Ubuntu wallpapers as an iso"])
+        self.assertEqual(self.run_cmd("score", "nope")[0], 2)
+        self.assertEqual(self.run_cmd("label", h(3), "clear")[0], 0)
+        self.assertEqual(self.run_cmd("score", "linux-iso")[1][0]["irrelevant"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

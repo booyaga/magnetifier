@@ -1,0 +1,28 @@
+# Settings for hooks/ask-model.py, a hook that asks a language model whether a
+# torrent is what a rule is looking for. Copy this file to hooks/ask-model.toml
+# (that name is git-ignored: your briefs say what you look for) and name the
+# hook in rules.toml:
+#
+#     [hooks]
+#     before_download = ["python", "hooks/ask-model.py"]
+#     timeout = 120          # above the timeout below
+#
+# Try it on one torrent without sending anything:
+#
+#     python magnetifier.py hook before_download <magnet | infohash | file.torrent>
+
+provider = "ollama"              # ollama | openai (any server with the OpenAI chat API: llama.cpp, LM Studio, vLLM)
+url = "http://127.0.0.1:11434"   # Ollama's address; an OpenAI-style server, e.g. "http://127.0.0.1:8080/v1"
+model = ""                       # a model you have; "ollama list" shows them
+key_env = ""                     # an environment variable holding a key, if the server wants one;
+                                 # name it in [hooks] pass_env too, hooks see few variables
+timeout = 100                    # seconds for the model's answer
+min_confidence = 0.7             # a yes or no less sure than this becomes "ask"
+no_brief = "yes"                 # a rule without a brief below: yes (the rule alone decides) | ask | no
+max_files = 200                  # file names sent to the model at most
+structured = true                # ask the server for the answer's JSON shape; false if it refuses that
+
+# What each rule is looking for, in plain words, by rule name.
+[briefs]
+doom-shareware = "the 1993 shareware release of Doom (DOOM1.WAD), any version, any packaging"
+linux-iso = "an official installer or live image of Ubuntu, Debian, Linux Mint or Fedora; no respins, no betas"

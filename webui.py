@@ -1,11 +1,25 @@
 """magnetifier's web page and JSON API, served by `magnetifier.py run`.
 
 Everything the page needs is under /api/...; the page itself is web/index.html.
-No framework, no authentication: it is meant for a box on your own network.
+No framework and no login: it is meant for a box on your own network, or for
+127.0.0.1 and an SSH tunnel. Three checks keep other web pages out of it
+anyway, since any page open in a browser on that network can send requests:
+
+- every POST must carry the header X-Magnetifier (the page sends it). A
+  browser sends such a header to another site only after asking that site
+  first (a CORS preflight), and this server never says yes, so a foreign page
+  cannot change anything;
+- a POST that names its Origin must come from this server's own origin;
+- the Host header must be an IP address, localhost, this machine's own name
+  or a name in [magnetifier] web_hosts. That stops DNS rebinding, where a
+  foreign name is made to point at this box so its page can read the API.
 """
 from __future__ import annotations
 
+import functools
+import ipaddress
 import json
+import socket
 import sys
 import threading
 import time
@@ -25,6 +39,45 @@ MASK = "••••••••"
 DOWNLOAD_FIELDS = ["id", "name", "hashString", "percentDone", "rateDownload", "rateUpload", "eta", "status",
                    "sizeWhenDone", "leftUntilDone", "errorString", "metadataPercentComplete", "downloadDir",
                    "isFinished", "uploadRatio"]
+
+
+def host_name(host_header: str) -> str:
+    """The name in a Host header: lower case, without the port, brackets or a trailing dot."""
+    h = host_header.strip().lower()
+    if h.startswith("["):                       # [::1]:5190
+        return h[1:h.find("]")] if "]" in h else h[1:]
+    if h.count(":") == 1:                       # name:port (a bare IPv6 address has several colons)
+        h = h.split(":", 1)[0]
+    return h.rstrip(".")
+
+
+@functools.lru_cache(maxsize=1)
+def own_names() -> frozenset[str]:
+    """This machine's own names: its host name, that name with .local, and its full name."""
+    names = set()
+    for n in (socket.gethostname(), socket.getfqdn()):
+        n = (n or "").strip().lower().rstrip(".")
+        if n:
+            names.update({n, n.split(".")[0], n.split(".")[0] + ".local"})
+    return frozenset(names)
+
+
+def host_allowed(host_header: str | None, extra: list[str] | None = None) -> bool:
+    """The DNS-rebinding guard. An IP address cannot be rebound and localhost
+    is not looked up in public DNS, so both always pass, as do this machine's
+    own names; web_hosts adds names (a "*" turns the check off)."""
+    if not host_header:
+        return True                 # browsers always send Host; only old command-line tools leave it out
+    extra = [x.strip().lower().rstrip(".") for x in extra or [] if x.strip()]
+    if "*" in extra:
+        return True
+    h = host_name(host_header)
+    try:
+        ipaddress.ip_address(h)
+        return True
+    except ValueError:
+        pass
+    return h == "localhost" or h.endswith(".localhost") or h in own_names() or h in extra
 
 
 def _redact(row: dict) -> dict:
@@ -72,6 +125,7 @@ class Api:
             store = e.store.stats()
             waiting = e.store.count("waiting")
             queued = e.store.count("queued")
+            judging = e.store.count("judging")
             rules_total = len(e.rules)
             rules_enabled = sum(1 for r in e.rules if r.enabled)
             rules_error = e.rules_error
@@ -85,6 +139,7 @@ class Api:
             "rules": {"total": rules_total, "enabled": rules_enabled, "error": rules_error},
             "counts": counts, "active": active, "max_active": max_active, "pending_metadata": pending_meta,
             "waiting": waiting, "queued": queued, "post_pending": post_pending, "last_error": last_error,
+            "judging": judging, "hooks_pending": e.hooks.pending(),
             "rates": {"seen_per_min": round(e.rate_per_min(1)), "matched_per_min": round(e.rate_per_min(2), 1)},
             "store": store, "transmission": self.transmission_status(), "crawler": crawler,
             "blacklist": {"enabled": e.cfg.blacklist.get("enabled", True), "terms": len(e.cfg.blacklist.get("words", []))
@@ -142,7 +197,11 @@ class Api:
                                 "files": fc.nfiles if fc else None, "wanted": len(fc.wanted) if fc else None,
                                 "wanted_bytes": fc.wanted_bytes if fc else None,
                                 "decision": stored.decision, "rule": stored.rule, "tried": stored.tried})
-        return {"scanned": scanned, "count": count, "tried": tried, "blocked": blocked, "matches": matches}
+        with self.e.lock:
+            score = mg.score_rule(rule, self.e.store, bl)       # the labels given for a rule of this name
+        score["missed"], score["wrongly_taken"] = score["missed"][:20], score["wrongly_taken"][:20]
+        return {"scanned": scanned, "count": count, "tried": tried, "blocked": blocked, "matches": matches,
+                "labels": score}
 
     # -- settings -------------------------------------------------------------
 
@@ -220,14 +279,31 @@ class Api:
             rule = e.cfg.rules_by_name.get(stored.rule or "") or mg.MANUAL_RULE
             fc = mg.check_files(rule, torrent.files, e.cfg.bl) if torrent.files_known else None
             wanted = set(fc.wanted) if fc else set()
+            labels = [{k: x[k] for k in ("rule", "label", "note")} for x in e.store.labels(infohash)]
         blocked = stored.decision == "blocked"
         return {"hash": torrent.infohash, "name": "" if blocked else torrent.name, "size": torrent.total_size(),
                 "decision": stored.decision, "rule": stored.rule, "seen_at": stored.seen_at, "tr_id": stored.tr_id,
                 "pushed_at": stored.pushed_at, "done_at": stored.done_at, "tried": stored.tried, "note": stored.note,
-                "post": stored.post, "has_metainfo": stored.info is not None,
+                "post": stored.post, "has_metainfo": stored.info is not None, "labels": labels,
                 "magnet": mg.make_magnet(torrent.infohash, "" if blocked else torrent.name),
                 "files": [] if blocked else [{"path": p, "size": s, "wanted": i in wanted, "padding": is_padding(p)}
                                              for i, (p, s) in enumerate(torrent.files)]}
+
+    def label(self, infohash: str, body: dict) -> dict:
+        """Marks a torrent relevant or irrelevant to a rule (default: the rule that took it)."""
+        e = self.e
+        note = str(body.get("note") or "").strip() or None
+        with e.lock:
+            stored = e.store.get(infohash)
+            if stored is None:
+                raise KeyError("unknown torrent")
+            rule = body.get("rule")
+            rule = (stored.rule or "") if rule is None else str(rule)
+            e.store.set_label(infohash, body.get("label"), rule, note)
+            e.store.maybe_commit(force=True)
+            labels = [{k: x[k] for k in ("rule", "label", "note")} for x in e.store.labels(infohash)]
+        e.log.event("labelled", hash=infohash, rule=rule, label=body.get("label"), note=note)
+        return {"labels": labels}
 
     def feed(self) -> dict:
         with self.e.lock:
@@ -287,14 +363,37 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):  # only errors, see below
         pass
 
+    def _common_headers(self) -> None:
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")                 # no framing: no clickjacking
+        self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
+        self.send_header("Referrer-Policy", "no-referrer")
+
     def _json(self, code: int, obj) -> None:
         body = json.dumps(obj, ensure_ascii=False, default=str).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        self._common_headers()
         self.end_headers()
         self.wfile.write(body)
+
+    def _refusal(self, method: str) -> str:
+        """Why a request is refused, or "" (see the module's docstring)."""
+        if not host_allowed(self.headers.get("Host"), self.api.e.cfg.magnetifier.get("web_hosts")):
+            return ("unknown host name: add it to [magnetifier] web_hosts if it is yours "
+                    "(IP addresses, localhost and this machine's own name always work)")
+        if method != "POST":
+            return ""
+        if not self.headers.get("X-Magnetifier"):
+            return "a POST needs the header X-Magnetifier: 1 (the page sends it; add it to scripts)"
+        origin = self.headers.get("Origin")
+        if origin is not None:
+            o = origin.strip().lower()
+            if o == "null" or urllib.parse.urlsplit(o).netloc != (self.headers.get("Host") or "").strip().lower():
+                return "a POST from another site is refused"
+        return ""
 
     def _body(self) -> dict:
         n = int(self.headers.get("Content-Length") or 0)
@@ -312,6 +411,9 @@ class Handler(BaseHTTPRequestHandler):
         parts = [p for p in url.path.split("/") if p]
         query = {k: v[0] for k, v in urllib.parse.parse_qs(url.query).items()}
         api = self.api
+        refusal = self._refusal(method)
+        if refusal:
+            return self._json(403, {"error": refusal})
         try:
             if method == "GET" and not parts:
                 return self._static("index.html")
@@ -354,6 +456,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(200, {"decision": "dismissed"})
                 if len(p) == 3 and p[0] == "torrent" and p[2] == "download":
                     return self._json(200, {"decision": api.e.push_stored(p[1].lower(), body.get("rule") or None)})
+                if len(p) == 3 and p[0] == "torrent" and p[2] == "label":
+                    return self._json(200, api.label(p[1].lower(), body))
                 if p == ["try"]:
                     return self._json(200, api.try_torrent(body))
             return self._json(404, {"error": "not found"})
@@ -375,7 +479,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        self._common_headers()
         self.end_headers()
         self.wfile.write(body)
 

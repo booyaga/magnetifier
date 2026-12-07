@@ -6,6 +6,10 @@ the staging folder.
 Every step is tried once. An archive that will not extract with the one or
 two methods available is left as it is and noted; nothing is retried later.
 Only paths inside the staging folder are ever deleted.
+
+Two hooks run here (see hookrun.py): after_download before anything moves
+(no: the torrent is removed with its data), after_move when the files have
+moved (logged only).
 """
 from __future__ import annotations
 
@@ -21,7 +25,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from matching import Rule, ext_matches
+from hookrun import HookResult, hook_argv, make_payload, run_hook
+from matching import Rule, Torrent, ext_matches
 from transmission import Transmission, TransmissionError
 
 _PART_RAR = re.compile(r"^(?P<stem>.+)\.part(?P<n>\d+)\.rar$", re.I)
@@ -220,12 +225,55 @@ def _extract_moved(targets: list[Path], eff: dict, res: dict) -> None:
             res["errors"].append(f"extract {target.name}: {err} (left as it is)")
 
 
+def _post_hook(name: str, job: PostJob, hooks: dict | None, cfg_dir: str, version: str, paths: dict,
+               res: dict, log: Callable[..., None] | None) -> HookResult | None:
+    argv = hook_argv(name, job.rule, hooks or {})
+    if not argv:
+        return None
+    payload = make_payload(name, Torrent(job.infohash, job.name, job.files), job.rule, version=version,
+                           wanted=job.wanted, paths=paths)
+    r = run_hook(name, argv, payload, float(hooks.get("timeout") or 120), cfg_dir or ".",
+                 str(hooks.get("on_error") or "ask"), hooks.get("pass_env") or [], bool(hooks.get("dry_run")))
+    res.setdefault("hooks", []).append({k: v for k, v in r.summary().items()
+                                        if k in ("hook", "code", "verdict", "acted", "note", "error", "duration")})
+    if log:
+        log("hook", hook=name, hash=job.infohash, name=job.name, code=r.code, verdict=r.verdict, acted=r.acted,
+            duration=r.duration, note=r.note or None, error=r.error or None,
+            stderr=(r.stderr or None) if r.error else None, problem=r.problem or None, dry_run=r.dry_run)
+    return r
+
+
 def run_job(job: PostJob, downloads: dict, transmission: dict, tr: Transmission | None,
-            log: Callable[..., None] | None = None) -> dict:
-    """Moves, extracts, cleans. Returns a result dict that the store keeps."""
+            log: Callable[..., None] | None = None, hooks: dict | None = None, cfg_dir: str = "",
+            version: str = "") -> dict:
+    """Runs the after_download hook, moves, extracts, cleans, runs the after_move
+    hook. Returns a result dict that the store keeps."""
     eff = _effective(job, downloads)
     res: dict = {"ok": False, "mode": eff["mode"], "moved": [], "extracted": [], "deleted": [], "errors": [],
                  "removed": False, "cleaned": False, "note": "", "started": int(time.time())}
+    staging = local_path(job.download_dir, transmission.get("staging_dir", ""), transmission.get("staging_dir_local", ""))
+    files = [str(staging / job.files[i][0]) for i in job.wanted if 0 <= i < len(job.files)]
+    r = _post_hook("after_download", job, hooks, cfg_dir, version, {"staging": str(staging), "files": files}, res, log)
+    if r is not None and r.acted == "no":
+        res.update(rejected=True, note=f"hook: {r.note or r.error or 'no'}")
+        if tr is not None:
+            try:
+                tr.remove([job.tr_id], delete_data=True)
+                res["removed"] = True
+            except TransmissionError as e:
+                res["errors"].append(f"transmission remove: {e}")
+        return res
+    _move_and_clean(job, eff, staging, tr, res, log)
+    if r is not None and r.acted == "ask":
+        res["note"] = "; ".join(x for x in (f"hook unsure, kept: {r.note or r.error}", res["note"]) if x)
+    if res["moved"]:
+        _post_hook("after_move", job, hooks, cfg_dir, version,
+                   {"moved": list(res["moved"]), "extracted": [x["into"] for x in res["extracted"]]}, res, log)
+    return res
+
+
+def _move_and_clean(job: PostJob, eff: dict, staging: Path, tr: Transmission | None, res: dict,
+                    log: Callable[..., None] | None) -> dict:
     if eff["mode"] == "none" or not eff["destination"]:
         res["ok"] = True
         res["note"] = "left in Transmission (no destination)" if eff["mode"] != "none" else "left in Transmission"
@@ -233,7 +281,6 @@ def run_job(job: PostJob, downloads: dict, transmission: dict, tr: Transmission 
     if not job.files:
         res["errors"].append("no file list")
         return res
-    staging = local_path(job.download_dir, transmission.get("staging_dir", ""), transmission.get("staging_dir_local", ""))
     if not staging.is_dir():
         res["errors"].append(f"staging folder not found here: {staging}")
         return res
@@ -339,10 +386,11 @@ class PostWorker:
     """Runs post-processing jobs one at a time in a thread."""
 
     def __init__(self, tr: Transmission | None, log: Callable[..., None] | None,
-                 on_done: Callable[[PostJob, dict], None]):
+                 on_done: Callable[[PostJob, dict], None], version: str = ""):
         self.tr = tr
         self.log = log
         self.on_done = on_done
+        self.version = version
         self.q: queue.Queue = queue.Queue()
         self.busy: str | None = None
         self.done = 0
@@ -351,18 +399,19 @@ class PostWorker:
     def start(self) -> None:
         self.thread.start()
 
-    def submit(self, job: PostJob, downloads: dict, transmission: dict) -> None:
-        self.q.put((job, dict(downloads), dict(transmission)))
+    def submit(self, job: PostJob, downloads: dict, transmission: dict, hooks: dict | None = None,
+               cfg_dir: str = "") -> None:
+        self.q.put((job, dict(downloads), dict(transmission), dict(hooks or {}), cfg_dir))
 
     def pending(self) -> int:
         return self.q.qsize() + (1 if self.busy else 0)
 
     def _run(self) -> None:
         while True:
-            job, downloads, transmission = self.q.get()
+            job, downloads, transmission, hooks, cfg_dir = self.q.get()
             self.busy = job.infohash
             try:
-                res = run_job(job, downloads, transmission, self.tr, self.log)
+                res = run_job(job, downloads, transmission, self.tr, self.log, hooks, cfg_dir, self.version)
             except Exception as e:  # noqa: BLE001
                 res = {"ok": False, "errors": [f"{type(e).__name__}: {e}"], "moved": [], "extracted": [],
                        "deleted": [], "removed": False, "cleaned": False, "note": "", "mode": ""}

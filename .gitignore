@@ -1,6 +1,9 @@
 # your own settings and rules (copy rules.example.toml to start)
 rules.toml
 *.toml.tmp
+# a hook's own settings (copy hooks/<name>.example.toml)
+hooks/*.toml
+!hooks/*.example.toml
 # local state
 transmission/
 *.sqlite3

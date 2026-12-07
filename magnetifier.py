@@ -21,6 +21,14 @@ Python 3.11 or newer, standard library only (pyzmq only for a magnetico feed).
     python magnetifier.py apply [--push]        # all rules over the untried history
     python magnetifier.py reset [--apply]       # clear the tried flags
     python magnetifier.py stats
+    python magnetifier.py find [words ...] [--files] [--rule R] [--type jpg] [--label relevant] ...
+    python magnetifier.py label <infohash> relevant|irrelevant|clear [--rule R] [--note TEXT]
+    python magnetifier.py score [rule]          # the rules against the labels
+    python magnetifier.py hook <hook> <magnet | infohash | file.torrent | JSON line> [--rule R]
+    python magnetifier.py probe-plan <infohash | file.torrent> [--max-file-size 8M] [--type nfo,jpg] [--budget 64M]
+
+Every capability is a command first; the page, the hooks and any agent
+build on these and on the store, never the other way round (AGENTS.md).
 """
 from __future__ import annotations
 
@@ -42,20 +50,23 @@ from typing import Callable, Iterable, Iterator
 
 import tomllib
 
-from bencode import (make_magnet, summary_to_torrent, torrent_from_any, torrent_from_bytes,  # noqa: F401
-                     torrent_from_file, torrent_from_magnet)
+from bencode import (BencodeError, make_magnet, summary_to_torrent, torrent_from_any,  # noqa: F401
+                     torrent_from_bytes, torrent_from_file, torrent_from_magnet)
 from config import (SECTIONS, Config, check_section, clean_rule, compile_rules, load_config,  # noqa: F401
                     new_config, save_config)
 from crawler import Crawler
-from matching import (MANUAL_RULE, Match, Rule, Torrent, check_files, evaluate, first_match, human)
+from hookrun import HOOK_POINTS, HookResult, HookWorker, hook_argv, make_payload, run_hook
+from matching import (MANUAL_RULE, FileCheck, Match, Rule, Torrent, check_files, evaluate, first_match, human,
+                      parse_size)
 from post import PostJob, PostWorker
+from probe import info_dict, plan_probe
 from store import ACTIVE, ALL_DECISIONS, IN_TRANSMISSION, UNTRIED, KnownHashes, Store, Stored  # noqa: F401
 from transmission import Transmission, TransmissionError
 
 __version__ = "0.2.2"
 
 # Decisions for which a torrent's info dict is kept in the store (a rule took it).
-KEEP_INFO = {"pending", "queued", "waiting"}
+KEEP_INFO = {"pending", "queued", "waiting", "judging"}
 REFETCH_TIMEOUT = 15.0      # seconds to look for a dropped info dict in the DHT before using a magnet
 
 TR_FIELDS = ["id", "name", "hashString", "percentDone", "status", "isFinished", "leftUntilDone", "rateDownload",
@@ -87,6 +98,17 @@ class Log:
 # Pusher: hands matches to Transmission, watches them, starts post-processing
 # --------------------------------------------------------------------------
 
+def narrow(fc: FileCheck, files: list[tuple[str, int]], name: str, only: frozenset[str]) -> FileCheck:
+    """A hook's wanted list applied to a rule's file selection: the files both
+    want. Transmission names the files of a multi-file torrent "name/path"; the
+    crawler's list (which the hook saw) has "path"."""
+    def rel(p: str) -> str:
+        return p[len(name) + 1:] if name and p.startswith(name + "/") else p
+    keep = [i for i in fc.wanted if rel(files[i][0]) in only or files[i][0] in only]
+    if not keep:
+        return FileCheck(False, "the hook wanted none of the files the rule takes", [], 0, fc.total_bytes, fc.nfiles)
+    return FileCheck(True, "", keep, sum(files[i][1] for i in keep), fc.total_bytes, fc.nfiles)
+
 @dataclass
 class Watched:
     torrent: Torrent
@@ -97,6 +119,7 @@ class Watched:
     percent: float = 0.0
     done_at: float = 0.0       # wall clock
     posted: bool = False
+    only: frozenset[str] | None = None   # a hook narrowed the selection to these paths
 
 
 class Pusher:
@@ -147,14 +170,14 @@ class Pusher:
                     return self._dup(torrent, rule, tid)
                 t = self.tr.get([tid], ["id", "files"])
                 files = [(f["name"], int(f["length"])) for f in (t[0].get("files") if t else [])]
-                return self._select(tid, torrent, rule, files, start=True)
+                return self._select(tid, torrent, rule, files, start=True, only=match.only)
             tid, dup = self.tr.add(magnet=make_magnet(torrent.infohash, torrent.name),
                                    download_dir=staging, labels=labels, paused=False)
             if dup:
                 return self._dup(torrent, rule, tid)
             self.watched[tid] = Watched(torrent, rule, "pending",
                                         deadline=now + float(self.cfg_get().downloads["metadata_timeout"]),
-                                        last_change=now)
+                                        last_change=now, only=match.only)
             self.store.set_decision(torrent.infohash, "pending", tr_id=tid, rule=rule.name)
             self.log.event("added", hash=torrent.infohash, name=torrent.name, rule=rule.name, tr_id=tid)
             return "pending"
@@ -171,8 +194,11 @@ class Pusher:
         self.log.event("dup", hash=torrent.infohash, name=torrent.name, rule=rule.name, tr_id=tid)
         return "dup"
 
-    def _select(self, tid: int, torrent: Torrent, rule: Rule, files: list[tuple[str, int]], start: bool) -> str:
+    def _select(self, tid: int, torrent: Torrent, rule: Rule, files: list[tuple[str, int]], start: bool,
+                only: frozenset[str] | None = None) -> str:
         fc = check_files(rule, files, self.cfg_get().bl)
+        if fc.ok and only is not None:
+            fc = narrow(fc, files, torrent.name, only)
         if not fc.ok:
             self.tr.remove([tid], delete_data=True)
             self.counts["rejected"] += 1
@@ -274,7 +300,7 @@ class Pusher:
     def _tick_pending(self, tid: int, w: Watched, t: dict, now: float) -> None:
         if float(t.get("metadataPercentComplete", 0)) >= 1 and t.get("files"):
             files = [(f["name"], int(f["length"])) for f in t["files"]]
-            self._select(tid, w.torrent, w.rule, files, start=False)
+            self._select(tid, w.torrent, w.rule, files, start=False, only=w.only)
         elif now > w.deadline:
             self.counts["nometa"] += 1
             self.tr.remove([tid], delete_data=True)
@@ -328,11 +354,11 @@ class Pusher:
                                  "deleted": [], "errors": [], "removed": False, "cleaned": False, "mode": "none"})
         else:
             cfg = self.cfg_get()
-            self.post.submit(job, cfg.downloads, cfg.transmission)
+            self.post.submit(job, cfg.downloads, cfg.transmission, cfg.hooks, str(cfg.path.parent))
 
     def post_done(self, job: PostJob, res: dict) -> None:
         """Called (under the engine lock) when post-processing of a job ended."""
-        decision = "finished" if res.get("ok") else "post-failed"
+        decision = "rejected" if res.get("rejected") else "finished" if res.get("ok") else "post-failed"
         note = res.get("note") or ("; ".join(res.get("errors") or [])[:300] or None)
         self.store.set_decision(job.infohash, decision, note=note, post=res)
         self.watched.pop(job.tr_id, None)
@@ -369,6 +395,7 @@ class Engine:
         self.crawler: Crawler | None = None
         self.known: KnownHashes | None = None
         self.post: PostWorker | None = None
+        self.hooks = HookWorker(self.hook_done, log.event)    # before_download hooks, off the lock
         self.threads: list[threading.Thread] = []
         self._stop = threading.Event()
         self._last_prune = time.monotonic()
@@ -396,6 +423,12 @@ class Engine:
             return "none"
         if match.rule.action == "log":
             return "log"
+        if not self.dry and hook_argv("before_download", match.rule, self.cfg.hooks):
+            return "judging"                  # the hook decides; hook_done takes it from there
+        return self._decide_taken(match)
+
+    def _decide_taken(self, match: Match) -> str:
+        """What happens to a match that is to be taken (no hook, or the hook said yes)."""
         if match.rule.ask:
             return "queued"
         if self.dry:
@@ -438,6 +471,8 @@ class Engine:
             if decision == "pending":
                 entry["decision"] = self.pusher.push(torrent, match, metainfo)   # the pusher counts its outcomes
                 return entry["decision"]
+            if decision == "judging":
+                self._submit_judging(torrent.infohash)
             fc = match.files
             self.log.event("match", hash=torrent.infohash, name=torrent.name, rule=rule_name, decision=decision,
                            wanted=len(fc.wanted) if fc else None, files=fc.nfiles if fc else None,
@@ -530,6 +565,95 @@ class Engine:
             if self.pusher:
                 self.pusher.post_done(job, res)
 
+    # -- hooks: before_download ----------------------------------------------------
+
+    def _submit_judging(self, infohash: str) -> None:
+        """Hands a torrent in "judging" to the hook worker. Called under the lock;
+        the hook runs on the worker's thread and reports to hook_done."""
+        stored = self.store.get(infohash)
+        if stored is None:
+            return
+        rule = self.cfg.rules_by_name.get(stored.rule or "")
+        argv = hook_argv("before_download", rule, self.cfg.hooks) if rule is not None else []
+        if not argv:            # the hook (or the rule) was taken out meanwhile: as if it said yes
+            self.hooks.submit(infohash, lambda: HookResult("before_download", [], verdict="yes",
+                                                           note="no before_download hook any more"))
+            return
+        hc = dict(self.cfg.hooks)
+        cfg_dir = str(self.cfg.path.parent)
+        payload = make_payload("before_download", stored.torrent, rule, self.cfg.bl, version=__version__,
+                               seen_at=stored.seen_at, decision=stored.decision)
+        self.hooks.submit(infohash, lambda: run_hook("before_download", argv, payload, float(hc["timeout"]), cfg_dir,
+                                                     hc["on_error"], hc["pass_env"], bool(hc["dry_run"])))
+
+    def resume_judging(self) -> int:
+        """Torrents an earlier run left in "judging" are judged again: one attempt per run."""
+        with self.lock:
+            rows = self.store.recent(100000, decisions=["judging"], exclude=())
+            for r in reversed(rows):
+                self._submit_judging(r["infohash"])
+        return len(rows)
+
+    def wait_hooks(self, timeout: float = 24 * 3600.0) -> bool:
+        return self.hooks.wait(timeout)
+
+    def hook_done(self, infohash: str, res: HookResult) -> None:
+        """What a before_download hook said about a torrent in "judging" (on the hook thread)."""
+        with self.lock:
+            stored = self.store.get(infohash)
+            if stored is None or stored.decision != "judging":
+                self.log.event("hook", hook=res.hook, hash=infohash, code=res.code, verdict=res.verdict,
+                               acted="nothing: it was decided meanwhile", duration=res.duration)
+                return
+            rule = self.cfg.rules_by_name.get(stored.rule or "")
+        metainfo = stored.info
+        if res.acted == "yes" and rule is not None and metainfo is None and self.pusher is not None:
+            metainfo = self.metainfo_for(stored)        # outside the lock: it may wait for the DHT
+        with self.lock:
+            latest = self.store.get(infohash)
+            if latest is None or latest.decision != "judging":
+                return
+            self._after_hook(stored, rule, res, metainfo)
+            self.store.maybe_commit(force=True)
+
+    def _after_hook(self, stored: Stored, rule: Rule | None, res: HookResult, metainfo: bytes | None) -> str:
+        t = stored.torrent
+        said = res.note or res.error or res.verdict
+        note = f"hook: {said}" if not res.dry_run or res.verdict == "yes" else \
+            f"hook said {res.verdict} (dry run, taken anyway): {said}"
+        m = None
+        if rule is None or not rule.enabled:
+            decision, note = "none", "hook: its rule is gone or disabled"
+        else:
+            m, reason = evaluate(rule, t, self.cfg.bl)
+            if m is None:
+                decision, note = "rejected", reason
+            elif res.acted == "no":
+                decision = "rejected"
+            elif res.acted == "ask":
+                decision = "queued"
+            else:
+                decision = ""
+                if res.wanted is not None and t.files_known:
+                    m.only = frozenset(t.files[i][0] for i in res.wanted if 0 <= i < len(t.files))
+                    if m.files is not None:
+                        m.files = narrow(m.files, t.files, t.name, m.only)
+                        if not m.files.ok:
+                            decision, note = "rejected", f"hook: {m.files.reason}"
+                decision = decision or self._decide_taken(m)
+        if decision == "pending":
+            self.store.set_decision(t.infohash, "pending", rule=rule.name, note=note)
+            decision = self.pusher.push(t, m, metainfo)       # the pusher counts its outcomes
+        else:
+            self.store.set_decision(t.infohash, decision, note=note)
+            self.counts[decision] += 1
+        self.log.event("hook", hook=res.hook, hash=t.infohash, name=t.name, rule=stored.rule, code=res.code,
+                       verdict=res.verdict, acted=res.acted, decision=decision, duration=res.duration,
+                       note=res.note or None, error=res.error or None,
+                       stderr=(res.stderr or None) if res.error else None, problem=res.problem or None,
+                       wanted=res.wanted, dry_run=res.dry_run)
+        return decision
+
     # -- rules and settings file ------------------------------------------------
 
     def reload_if_changed(self) -> None:
@@ -619,6 +743,8 @@ class Engine:
                     self.store.set_decision(t.infohash, decision, rule=match.rule.name)
                     self.log.event("match", hash=t.infohash, name=t.name, rule=match.rule.name, decision=decision,
                                    source="history")
+                    if decision == "judging":
+                        self._submit_judging(t.infohash)
             self.store.maybe_commit(force=True)
         out = {"scanned": scanned, "matched": sum(per_rule.values()), "per_rule": dict(per_rule),
                "pushed": push, "decisions": {k: v for k, v in decisions.items() if v}}
@@ -938,6 +1064,45 @@ def open_source(spec: str, engine: Engine, follow: bool = False) -> Iterator[Tor
 
 
 # --------------------------------------------------------------------------
+# Labels: how the rules fare against the user's own judgement
+# --------------------------------------------------------------------------
+
+def score_rule(rule: Rule, store: Store, bl) -> dict:
+    """Runs one rule over the torrents labelled for it: the relevant ones it
+    takes and misses, the irrelevant ones it takes. Keywords and file filters
+    only; hooks are not run. Blocked torrents are counted, never named."""
+    out = {"rule": rule.name, "relevant": 0, "relevant_taken": 0, "irrelevant": 0, "irrelevant_taken": 0,
+           "blocked": 0, "precision": None, "recall": None, "missed": [], "wrongly_taken": []}
+    for lab in store.labels(rule=rule.name):
+        stored = store.get(lab["infohash"])
+        if stored is None:
+            continue
+        t = stored.torrent
+        if bl.check(t):
+            out["blocked"] += 1
+            continue
+        m, reason = evaluate(rule, t, bl)
+        item = {"hash": t.infohash, "name": t.name, "note": lab["note"]}
+        if lab["label"] == "relevant":
+            out["relevant"] += 1
+            if m:
+                out["relevant_taken"] += 1
+            else:
+                out["missed"].append({**item, "reason": reason})
+        else:
+            out["irrelevant"] += 1
+            if m:
+                out["irrelevant_taken"] += 1
+                out["wrongly_taken"].append(item)
+    taken = out["relevant_taken"] + out["irrelevant_taken"]
+    if taken:
+        out["precision"] = round(out["relevant_taken"] / taken, 3)
+    if out["relevant"]:
+        out["recall"] = round(out["relevant_taken"] / out["relevant"], 3)
+    return out
+
+
+# --------------------------------------------------------------------------
 # Command line
 # --------------------------------------------------------------------------
 
@@ -1025,9 +1190,10 @@ def cmd_run(cfg: Config, args) -> int:
     engine = Engine(cfg, store, log, pusher, dry=args.dry_run, log_all=args.log_all or cfg.magnetifier["log_all"])
     resumed = pusher.resume(cfg.rules_by_name) if pusher else 0
     if pusher:
-        engine.post = PostWorker(pusher.tr, log.event, engine.post_done)
+        engine.post = PostWorker(pusher.tr, log.event, engine.post_done, __version__)
         pusher.post = engine.post
         engine.post.start()
+        resumed += engine.resume_judging()
     web = None if args.no_web else (args.web or cfg.magnetifier["web"])
     server = None
     if web:
@@ -1054,6 +1220,7 @@ def cmd_replay(cfg: Config, args) -> int:
               db=store.path)
     try:
         engine.run_source(source_jsonl(args.file, follow=args.follow))
+        engine.wait_hooks()
     finally:
         store.close()
     return 0
@@ -1155,6 +1322,7 @@ def cmd_apply(cfg: Config, args) -> int:
     engine = Engine(cfg, store, log, pusher, dry=not args.push)
     try:
         out = engine.apply_history(push=args.push)
+        engine.wait_hooks()
         if pusher:
             _wait_for_pusher(pusher, float(cfg.downloads["metadata_timeout"]))
     finally:
@@ -1168,6 +1336,7 @@ def cmd_reset(cfg: Config, args) -> int:
     engine = Engine(cfg, store, log, pusher, dry=not args.apply)
     try:
         out = engine.reset_tried(apply=args.apply)
+        engine.wait_hooks()
         if pusher:
             _wait_for_pusher(pusher, float(cfg.downloads["metadata_timeout"]))
     finally:
@@ -1190,6 +1359,141 @@ def cmd_stats(cfg: Config, args) -> int:
     for k, v in sorted(s["by_decision"].items(), key=lambda kv: -kv[1]):
         print(f"  {k:<12} {v}")
     return 0
+
+
+def cmd_hook(cfg: Config, args) -> int:
+    """Runs a configured hook on one torrent and prints what it said. Nothing else
+    happens: no decision is stored, nothing is sent. Exits like the hook."""
+    try:
+        torrent, _ = torrent_from_any(args.source)
+    except (ValueError, OSError) as e:
+        print(f"hook: {e}", file=sys.stderr)
+        return 2
+    store, _, _ = _open(cfg, args, need_transmission=False)
+    try:
+        stored = store.get(torrent.infohash)
+    finally:
+        store.close()
+    if stored is not None and stored.torrent.files_known and not torrent.files_known:
+        torrent = stored.torrent
+    if cfg.bl.check(torrent):
+        print("hook: blocked by the global blacklist; hooks never see such torrents", file=sys.stderr)
+        return 2
+    if args.rule:
+        rule = cfg.rules_by_name.get(args.rule)
+        if rule is None:
+            print(f"hook: no rule named {args.rule!r}", file=sys.stderr)
+            return 2
+    else:
+        m = first_match(cfg.rules, torrent, cfg.bl)
+        rule = m.rule if m else None
+    payload = make_payload(args.hook, torrent, rule, cfg.bl, version=__version__,
+                           seen_at=stored.seen_at if stored else None, decision=stored.decision if stored else None,
+                           paths=None if args.hook == "before_download" else {})
+    if args.payload:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+    argv = hook_argv(args.hook, rule, cfg.hooks)
+    if not argv:
+        print(f"hook: no {args.hook} hook is set" + (f" for rule {rule.name!r}" if rule else ""), file=sys.stderr)
+        return 2
+    h = cfg.hooks
+    res = run_hook(args.hook, argv, payload, float(h["timeout"]), str(cfg.path.parent), h["on_error"], h["pass_env"])
+    print(json.dumps(res.summary(), ensure_ascii=False))
+    return 3 if res.error else {"yes": 0, "no": 10, "ask": 20}[res.verdict]
+
+
+def _size_arg(v: str | None) -> int | None:
+    return parse_size(v) if v not in (None, "") else None
+
+
+def cmd_find(cfg: Config, args) -> int:
+    store, _, _ = _open(cfg, args, need_transmission=False)
+    try:
+        rows = store.find(args.words, in_files=args.files, rule=args.rule, decision=args.decision,
+                          label=args.label, label_rule=args.label_rule,
+                          types=[x for t in args.type or [] for x in t.split(",")],
+                          size_min=_size_arg(args.min_size), size_max=_size_arg(args.max_size),
+                          since=int(time.time() - args.days * 86400) if args.days else None, limit=args.limit)
+    finally:
+        store.close()
+    for r in rows:
+        r["magnet"] = make_magnet(r["infohash"], r["name"])
+        print(json.dumps(r, ensure_ascii=False))
+    print(f"find: {len(rows)} found{' (the limit)' if len(rows) >= args.limit else ''}", file=sys.stderr)
+    return 0 if rows else 1
+
+
+def cmd_label(cfg: Config, args) -> int:
+    store, log, _ = _open(cfg, args, need_transmission=False)
+    try:
+        h = args.infohash.strip().lower()
+        stored = store.get(h)
+        if stored is None:
+            print(f"label: {h} is not in the store", file=sys.stderr)
+            return 2
+        rule = stored.rule or "" if args.rule is None else args.rule
+        store.set_label(h, args.label, rule, args.note)
+        store.maybe_commit(force=True)
+        log.event("labelled", hash=h, rule=rule, label=args.label, note=args.note)
+    finally:
+        store.close()
+    return 0
+
+
+def cmd_score(cfg: Config, args) -> int:
+    rules = cfg.rules
+    if args.rule:
+        if args.rule not in cfg.rules_by_name:
+            print(f"score: no rule named {args.rule!r}", file=sys.stderr)
+            return 2
+        rules = [cfg.rules_by_name[args.rule]]
+    store, _, _ = _open(cfg, args, need_transmission=False)
+    try:
+        for rule in rules:
+            print(json.dumps(score_rule(rule, store, cfg.bl), ensure_ascii=False))
+    finally:
+        store.close()
+    return 0
+
+
+def cmd_probe_plan(cfg: Config, args) -> int:
+    """What fetching only the small files of one torrent would cost, piece by
+    piece (probe.py). Reads a .torrent file, or the store's copy of the info
+    dict, which the store keeps for torrents a rule took. Nothing is fetched."""
+    try:
+        torrent, raw = torrent_from_any(args.source)
+    except (ValueError, OSError) as e:
+        print(f"probe-plan: {e}", file=sys.stderr)
+        return 2
+    if raw is None:
+        store, _, _ = _open(cfg, args, need_transmission=False)
+        try:
+            stored = store.get(torrent.infohash)
+        finally:
+            store.close()
+        if stored is None or stored.info is None:
+            print("probe-plan: the store keeps no info dict for it (only for torrents a rule took); "
+                  "give its .torrent file", file=sys.stderr)
+            return 2
+        torrent, raw = stored.torrent, stored.info
+    if cfg.bl.check(torrent):
+        print("probe-plan: blocked by the global blacklist", file=sys.stderr)
+        return 2
+    try:
+        plan = plan_probe(info_dict(raw), parse_size(args.max_file_size),
+                          [x for t in args.type or [] for x in t.split(",")],
+                          parse_size(args.budget) if args.budget else None)
+    except (BencodeError, ValueError) as e:
+        print(f"probe-plan: {e}", file=sys.stderr)
+        return 2
+    print(json.dumps({"infohash": torrent.infohash, "name": torrent.name, **plan}, ensure_ascii=False, indent=1))
+    p = plan["probe"]
+    n = lambda k, word: f"{p[k]} {word}{'' if p[k] == 1 else 's'}"  # noqa: E731
+    print(f"probe-plan: {n('files', 'file')} ({human(p['bytes'])}) in {n('pieces', 'piece')} of "
+          f"{human(plan['piece_length'])}: {human(p['download'])} to download, {human(p['along'])} of it "
+          f"from other files; {p['share']:.1%} of the torrent", file=sys.stderr)
+    return 0 if p["files"] else 1
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1244,6 +1548,45 @@ def main(argv: list[str] | None = None) -> int:
 
     p = sub.add_parser("stats", help="counts from the store")
     p.set_defaults(fn=cmd_stats)
+
+    p = sub.add_parser("find", help="search the store; JSON lines, newest first (blocked torrents never show)")
+    p.add_argument("words", nargs="*", help="every word must occur in the name, case-insensitively")
+    p.add_argument("--files", action="store_true", help="a word may also occur in a file path")
+    p.add_argument("--rule", help="taken by this rule")
+    p.add_argument("--decision", choices=ALL_DECISIONS)
+    p.add_argument("--label", choices=["relevant", "irrelevant", "any"], help="only labelled torrents")
+    p.add_argument("--label-rule", help="with --label: labelled for this rule")
+    p.add_argument("--type", action="append", help="has a file of this type (jpg or jpg,png; repeatable)")
+    p.add_argument("--min-size", help="total size, e.g. 700M")
+    p.add_argument("--max-size")
+    p.add_argument("--days", type=float, default=0, help="seen in the last N days")
+    p.add_argument("--limit", type=int, default=50)
+    p.set_defaults(fn=cmd_find)
+
+    p = sub.add_parser("label", help="mark a stored torrent relevant or irrelevant to a rule (score uses it)")
+    p.add_argument("infohash")
+    p.add_argument("label", choices=["relevant", "irrelevant", "clear"])
+    p.add_argument("--rule", help="the rule it is (ir)relevant to; default: the rule that took it, else none")
+    p.add_argument("--note")
+    p.set_defaults(fn=cmd_label)
+
+    p = sub.add_parser("score", help="how each rule fares against the labels: relevant taken or missed, irrelevant taken")
+    p.add_argument("rule", nargs="?")
+    p.set_defaults(fn=cmd_score)
+
+    p = sub.add_parser("hook", help="run a configured hook on one torrent and print its verdict; nothing is sent")
+    p.add_argument("hook", choices=HOOK_POINTS)
+    p.add_argument("source", help="magnet link, infohash, .torrent file or JSON line")
+    p.add_argument("--rule", help="as if this rule matched (default: the first rule that matches)")
+    p.add_argument("--payload", action="store_true", help="only print what the hook would get on stdin")
+    p.set_defaults(fn=cmd_hook)
+
+    p = sub.add_parser("probe-plan", help="what fetching only the small files of a torrent costs, piece by piece")
+    p.add_argument("source", help="infohash, magnet link or .torrent file")
+    p.add_argument("--max-file-size", default="8M", help="the probe takes files up to this size (default 8M)")
+    p.add_argument("--type", action="append", help="only files of this type (nfo or jpg,png; repeatable)")
+    p.add_argument("--budget", help="at most this much to download, e.g. 64M; the cheapest files first")
+    p.set_defaults(fn=cmd_probe_plan)
 
     args = ap.parse_args(argv)
     try:
