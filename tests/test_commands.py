@@ -1,5 +1,5 @@
-"""The command line as scripts use it: find, label, score (and hook and
-probe-plan in their own test files)."""
+"""The command line as scripts use it: find, label, score, versions, backup
+(and hook and probe-plan in their own test files)."""
 import contextlib
 import io
 import json
@@ -106,6 +106,43 @@ class SameFilesVersionsTests(CommandBase):
         code, rows, _ = self.run_cmd("find", "--rule-version", v)
         self.assertEqual([r["name"] for r in rows], ["ubuntu-24.04-server.iso"])
         self.assertEqual(self.run_cmd("versions", "nope")[0], 1)
+
+
+class BackupTests(CommandBase):
+    def test_backup_while_the_store_is_being_written(self):
+        folder = self.dir / "copies"
+        folder.mkdir()
+        for day in range(1, 7):                               # older copies, named as backup names them
+            (folder / f"s-200001{day:02d}-040000.sqlite3").write_bytes(b"an older copy")
+        (folder / "s-notes.sqlite3").write_text("not a copy")
+        writer = Store(self.db)                               # as run holds it: a write not yet committed
+        self.addCleanup(writer.close)
+        writer.insert(T(9, "not committed yet", [("u.iso", 5_000_000)]), None, "none")
+        code, rows, err = self.run_cmd("backup", "--to", str(folder), "--keep", "3")
+        self.assertEqual(code, 0, err)
+        copy = Path(rows[0]["backup"])
+        self.assertEqual(rows[0]["torrents"], 4, "the snapshot holds what was committed")
+        self.assertEqual(sorted(Path(p).name for p in rows[0]["removed"]),
+                         [f"s-200001{day:02d}-040000.sqlite3" for day in range(1, 5)])
+        self.assertEqual(sorted(p.name for p in folder.iterdir()),
+                         sorted(["s-20000105-040000.sqlite3", "s-20000106-040000.sqlite3", copy.name,
+                                 "s-notes.sqlite3"]), "only copies of this store are ever deleted")
+        s = Store(str(copy))
+        self.addCleanup(s.close)
+        self.assertEqual(s.get(T(1, "", []).infohash).decision, "finished")
+        self.assertIn("4 torrents", err)
+
+    def test_backup_next_to_the_store_and_refusals(self):
+        code, rows, _ = self.run_cmd("backup")
+        self.assertEqual(code, 0)
+        self.assertEqual(Path(rows[0]["backup"]).parent, self.dir / "backups")
+        self.assertEqual(rows[0]["removed"], [])
+        self.assertEqual(self.run_cmd("backup", "--keep", "-1")[0], 2)
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            code = mg.main(["-c", str(self.cfg.path), "--db", str(self.dir / "none.sqlite3"), "backup"])
+        self.assertEqual(code, 2)
+        self.assertIn("no store", err.getvalue())
 
 
 if __name__ == "__main__":

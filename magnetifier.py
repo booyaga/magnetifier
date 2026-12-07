@@ -21,6 +21,7 @@ Python 3.11 or newer, standard library only (pyzmq only for a magnetico feed).
     python magnetifier.py apply [--push]        # all rules over the untried history
     python magnetifier.py reset [--apply]       # clear the tried flags
     python magnetifier.py stats
+    python magnetifier.py backup [--to DIR] [--keep 5]   # a checked copy of the store, safe while run runs
     python magnetifier.py find [words ...] [--files] [--rule R] [--type jpg] [--label relevant] ...
     python magnetifier.py find --same-files <infohash>      # renamed re-uploads: the same file sizes
     python magnetifier.py versions [rule]       # every rule version kept, with what it decided
@@ -39,6 +40,7 @@ import base64
 import json
 import os
 import queue
+import re
 import shutil
 import sqlite3
 import sys
@@ -66,7 +68,7 @@ from store import (ACTIVE, ALL_DECISIONS, IN_TRANSMISSION, UNTRIED, WAKE_FROM, K
                    Stored, sizes_hash)
 from transmission import Transmission, TransmissionError
 
-__version__ = "0.4.0"
+__version__ = "0.4.1"
 
 # Decisions for which a torrent's info dict is kept in the store (a rule took it).
 KEEP_INFO = {"pending", "queued", "waiting", "judging"}
@@ -82,10 +84,22 @@ TR_FIELDS = ["id", "name", "hashString", "percentDone", "status", "isFinished", 
 # Log: one JSON line per event
 # --------------------------------------------------------------------------
 
+LOG_MAX_BYTES = 50 << 20    # the log file rotates at this size ...
+LOG_KEEP = 3                # ... and this many old ones are kept (log.1 the newest)
+
+
 class Log:
-    def __init__(self, path: str = "", quiet: bool = False):
+    """One JSON line per event on stdout and, when a path is set, in that file.
+    The file rotates by size: past max_bytes it becomes path.1 (path.1 becomes
+    path.2, and so on) and the oldest beyond keep goes."""
+
+    def __init__(self, path: str = "", quiet: bool = False, max_bytes: int = LOG_MAX_BYTES, keep: int = LOG_KEEP):
+        self.path = path
         self.f = open(path, "a", encoding="utf-8") if path else None
         self.quiet = quiet
+        self.max_bytes = max_bytes
+        self.keep = max(1, keep)
+        self.rotate_at = max_bytes
         self.lock = threading.Lock()
 
     def event(self, ev: str, **kw) -> None:
@@ -97,6 +111,36 @@ class Log:
             if self.f:
                 self.f.write(line + "\n")
                 self.f.flush()
+                if self.max_bytes > 0 and self.f.tell() >= self.rotate_at:
+                    self._rotate()
+
+    def _rotate(self) -> None:
+        """Runs after the line that crossed the limit, so every line stays whole
+        in one file. On Windows a file another program holds open cannot be
+        renamed: then writing goes on in the same file, and the next try comes
+        after another MiB."""
+        size = self.f.tell()
+        self.f.close()
+        try:
+            for i in range(self.keep - 1, 0, -1):
+                if os.path.exists(f"{self.path}.{i}"):
+                    os.replace(f"{self.path}.{i}", f"{self.path}.{i + 1}")
+            os.replace(self.path, f"{self.path}.1")
+            self.rotate_at = self.max_bytes
+        except OSError as e:
+            self.rotate_at = size + (1 << 20)
+            print(f"[magnetifier] could not rotate {self.path}: {e}", file=sys.stderr)
+        try:
+            self.f = open(self.path, "a", encoding="utf-8")
+        except OSError as e:
+            self.f = None
+            print(f"[magnetifier] stopped writing {self.path}: {e}; events still go to stdout", file=sys.stderr)
+
+    def close(self) -> None:
+        with self.lock:
+            if self.f:
+                self.f.close()
+                self.f = None
 
 
 # --------------------------------------------------------------------------
@@ -125,6 +169,7 @@ class Watched:
     done_at: float = 0.0       # wall clock
     posted: bool = False
     only: frozenset[str] | None = None   # a hook narrowed the selection to these paths
+    in_queue: bool = False     # waits in Transmission's own download queue (logged once)
 
 
 class Pusher:
@@ -316,16 +361,27 @@ class Pusher:
 
     def _tick_download(self, tid: int, w: Watched, t: dict, now: float, d: dict) -> None:
         pct = float(t.get("percentDone") or 0.0)
+        status = int(t.get("status", 4))
         if pct > w.percent + 1e-9:
             w.percent = pct
             w.last_change = now
-        if pct >= 1.0 and int(t.get("status", 4)) not in (1, 2):
+        if pct >= 1.0 and status not in (1, 2):
             w.phase = "done"
             w.done_at = time.time()
             self.counts["done"] += 1
             self.store.set_decision(w.torrent.infohash, "done", rule=w.rule.name)
             self.log.event("done", hash=w.torrent.infohash, name=w.torrent.name, rule=w.rule.name, tr_id=tid)
             return
+        if status in (1, 2, 3):
+            # Checking its data (1, 2) or held in Transmission's own download queue (3): that is no
+            # stall, so the timer starts again from when Transmission lets it download.
+            w.last_change = now
+            if status == 3 and not w.in_queue:
+                w.in_queue = True
+                self.log.event("transmission-queue", hash=w.torrent.infohash, name=w.torrent.name,
+                               rule=w.rule.name, tr_id=tid)
+            return
+        w.in_queue = False
         stall = float(d.get("stall_hours") or 0) * 3600
         if stall > 0 and now - w.last_change > stall:
             self.counts["stalled"] += 1
@@ -1471,6 +1527,55 @@ def _size_arg(v: str | None) -> int | None:
     return parse_size(v) if v not in (None, "") else None
 
 
+def cmd_backup(cfg: Config, args) -> int:
+    """A checked copy of the store, safe while run is running: SQLite's VACUUM
+    INTO reads one consistent snapshot and leaves the store as it is. Copies
+    beyond --keep go, oldest first; only files named like a copy of this
+    store are ever deleted."""
+    if args.keep < 0:
+        print("--keep is 0 (keep every copy) or more", file=sys.stderr)
+        return 2
+    db = Path(args.db or cfg.resolve(cfg.magnetifier["db"]))
+    if not db.is_file():
+        print(f"no store at {db}", file=sys.stderr)
+        return 2
+    folder = Path(args.to) if args.to else db.parent / "backups"
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / f"{db.stem}-{time.strftime('%Y%m%d-%H%M%S')}{db.suffix}"
+    if target.exists():
+        print(f"{target} exists already; try again in a second", file=sys.stderr)
+        return 1
+    try:
+        con = sqlite3.connect(str(db), timeout=30)
+        try:
+            con.execute("VACUUM INTO ?", (str(target),))
+        finally:
+            con.close()
+        con = sqlite3.connect(str(target))
+        try:
+            check = con.execute("PRAGMA quick_check").fetchone()[0]
+            torrents = con.execute("SELECT COUNT(*) FROM torrents").fetchone()[0]
+        finally:
+            con.close()
+    except sqlite3.Error as e:
+        check, torrents = str(e), 0
+    if check != "ok":
+        target.unlink(missing_ok=True)
+        print(f"backup failed ({check}); the older copies are kept", file=sys.stderr)
+        return 1
+    copy_name = re.compile(re.escape(db.stem) + r"-\d{8}-\d{6}" + re.escape(db.suffix))
+    copies = sorted(p for p in folder.iterdir() if p.is_file() and copy_name.fullmatch(p.name))
+    removed = copies[:-args.keep] if args.keep else []
+    for p in removed:
+        p.unlink()
+    size = target.stat().st_size
+    print(json.dumps({"backup": str(target), "bytes": size, "torrents": torrents,
+                      "removed": [str(p) for p in removed]}, ensure_ascii=False))
+    print(f"backup: {target} ({human(size)}, {torrents} torrents); {len(removed)} older copies removed",
+          file=sys.stderr)
+    return 0
+
+
 def cmd_find(cfg: Config, args) -> int:
     store, _, _ = _open(cfg, args, need_transmission=False)
     same = args.same_files.strip().lower() if args.same_files else None
@@ -1643,6 +1748,11 @@ def main(argv: list[str] | None = None) -> int:
 
     p = sub.add_parser("stats", help="counts from the store")
     p.set_defaults(fn=cmd_stats)
+
+    p = sub.add_parser("backup", help="a checked copy of the store, safe while run runs; the oldest beyond --keep go")
+    p.add_argument("--to", help="the folder for the copies (default: backups next to the store; another disk is better)")
+    p.add_argument("--keep", type=int, default=5, help="how many copies to keep, the newest (default 5; 0 keeps all)")
+    p.set_defaults(fn=cmd_backup)
 
     p = sub.add_parser("find", help="search the store; JSON lines, newest first (blocked torrents never show)")
     p.add_argument("words", nargs="*", help="every word must occur in the name, case-insensitively")

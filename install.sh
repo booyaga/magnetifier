@@ -15,6 +15,9 @@
 # fixed (the daemon's default) and, where the network advertises IPv6 that does
 # not reach the internet, set "bind-address-ipv6": "::" so that Transmission 4.1
 # does not tie trackers and web seeds to the dead address (README, "Transmission").
+# Set "download-queue-enabled": false and "seed-queue-enabled": false too:
+# magnetifier is the queue (max_active). Edit the file while the daemon is
+# stopped; it rewrites settings.json when it exits.
 #
 # Safe to run again: it only creates what is missing.
 set -euo pipefail

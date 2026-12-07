@@ -110,7 +110,7 @@ class FakeTransmission:
         for tid, t in list(self.torrents.items()):
             if ids is not None and tid not in ids and t["hash"] not in ids:
                 continue
-            status = 0 if t["paused"] else (6 if t["percent"] >= 1 else 4)
+            status = 0 if t["paused"] else 3 if t.get("queued") else (6 if t["percent"] >= 1 else 4)
             has = t["metadata"]
             out.append({
                 "id": tid, "hashString": t["hash"], "name": t["name"], "percentDone": t["percent"],

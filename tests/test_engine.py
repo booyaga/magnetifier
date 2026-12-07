@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 import os
 import sys
@@ -6,6 +8,7 @@ import time
 import unittest
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -30,6 +33,17 @@ FX = load_fixtures()
 def nature():
     return make_metainfo("Nature Wallpapers 4K", [("001.jpg", 5_000_000), ("002.png", 4_000_000),
                                                    ("readme.txt", 2000), (".pad/65536", 65536)])
+
+
+class Recorder(mg.Log):
+    """A log that keeps its events for the test to read."""
+
+    def __init__(self):
+        super().__init__(quiet=True)
+        self.events: list[tuple[str, dict]] = []
+
+    def event(self, ev: str, **kw) -> None:
+        self.events.append((ev, kw))
 
 
 class EngineBase(unittest.TestCase):
@@ -198,6 +212,24 @@ class PushTests(EngineBase):
         self.assertEqual(row.decision, "stalled")
         self.assertTrue(row.note.startswith("no progress"))
         self.assertEqual(tr.of_kind("remove"), [("remove", [1], True)])
+
+    def test_no_stall_while_transmission_queues_it(self):
+        tr = FakeTransmission()
+        e = self.engine(tr=tr)
+        e.cfg.downloads["stall_hours"] = 1e-7
+        t, meta = nature()
+        e.handle(t, meta)
+        rec = e.pusher.log = Recorder()
+        tr.torrents[1]["queued"] = True          # status 3: held in Transmission's own download queue
+        for _ in range(3):
+            time.sleep(0.02)
+            force_tick(e)
+        self.assertEqual(e.store.get(t.infohash).decision, "download", "waiting in Transmission's queue is no stall")
+        self.assertEqual([ev for ev, _ in rec.events], ["transmission-queue"], "logged once")
+        tr.torrents[1]["queued"] = False
+        time.sleep(0.02)
+        force_tick(e)
+        self.assertEqual(e.store.get(t.infohash).decision, "stalled", "the timer runs again once it may download")
 
     def test_seed_mode_waits_for_transmission(self):
         tr = FakeTransmission()
@@ -672,6 +704,50 @@ class ReuploadWakeVersionTests(EngineBase):
         self.assertEqual([r["infohash"] for r in e.store.find(version=v2)], [t3.infohash])
         self.assertEqual([(r["version"], r["decided"]) for r in e.store.rule_versions("photo-packs")],
                          [(v1, {"finished": 1}), (v2, {"download": 1})])
+
+
+class LogTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = os.path.join(self.tmp.name, "m.log")
+
+    def lines(self, suffix: str = "") -> list[dict]:
+        p = Path(self.path + suffix)
+        return [json.loads(x) for x in p.read_text(encoding="utf-8").splitlines()] if p.exists() else []
+
+    def test_rotation_keeps_every_line_whole(self):
+        log = mg.Log(self.path, quiet=True, max_bytes=400, keep=2)
+        for n in range(60):
+            log.event("tick", n=n)
+        log.close()
+        self.assertFalse(os.path.exists(self.path + ".3"), "only two old files are kept")
+        ns = [x["n"] for x in self.lines(".2") + self.lines(".1") + self.lines()]
+        self.assertGreater(ns[0], 0, "the oldest lines went with the oldest file")
+        self.assertEqual(ns, list(range(ns[0], 60)), "no line lost, doubled or split across the files kept")
+        for suffix in (".1", ".2"):
+            size = os.path.getsize(self.path + suffix)
+            self.assertGreaterEqual(size, 400, "a file rotates after the line that crossed the limit")
+            self.assertLess(size, 500)
+
+    def test_a_file_that_cannot_be_renamed_keeps_its_lines(self):
+        log = mg.Log(self.path, quiet=True, max_bytes=200, keep=2)
+        self.addCleanup(log.close)
+        tried = []
+
+        def refuse(src, dst):
+            tried.append(src)
+            raise PermissionError("another program holds it open")
+
+        err = io.StringIO()
+        with mock.patch.object(mg.os, "replace", refuse), contextlib.redirect_stderr(err):
+            for n in range(10):
+                log.event("tick", n=n)
+        self.assertEqual([x["n"] for x in self.lines()], list(range(10)), "writing went on in the same file")
+        self.assertEqual(tried, [self.path], "one try, then not again before another MiB")
+        self.assertIn("could not rotate", err.getvalue())
+        self.assertFalse(os.path.exists(self.path + ".1"))
+        self.assertGreater(log.rotate_at, os.path.getsize(self.path))
 
 
 if __name__ == "__main__":

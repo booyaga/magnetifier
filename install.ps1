@@ -106,6 +106,8 @@ if ($Transmission) {
                 # computer's global IPv6 address, and where that address is advertised but does not reach
                 # the internet, every tracker with an AAAA record and every web seed stalls.
                 "bind-address-ipv6" = "::"
+                # magnetifier is the queue (max_active): Transmission's own would hold the sixth download back.
+                "download-queue-enabled" = $false; "seed-queue-enabled" = $false
                 "ratio-limit-enabled" = $false; "idle-seeding-limit-enabled" = $false; "encryption" = 1
                 "user-has-given-informed-consent" = $true    # skips the GUI's first-run notice
             }

@@ -79,6 +79,18 @@ run downstream.
 - **Post-processing never retries.** Extraction is one attempt per method
   with a timeout; a corrupt archive is left as it is and reported, never
   looped on.
+- **Backups are snapshots, and an update is a pull.** `backup` copies the
+  store with SQLite's `VACUUM INTO`, which reads one consistent snapshot
+  while `run` keeps writing, and checks the copy before older ones go.
+  Everything of the user's (rules, hook settings, the store, logs,
+  backups) stays out of Git, so an update is stop, back up, `git pull`,
+  start; a newer version brings the store up to date when it first opens
+  it.
+- **The log rotates by size**: at 50 MB, keeping three old files, and only
+  after the line that crossed the limit, so no line is split. A file
+  another program holds open on Windows cannot be renamed; writing then
+  goes on in it and the next try comes a MiB later. Under systemd,
+  journald keeps stdout and `log` can stay empty.
 - **It is a personal tool first.** No login on the page, the Transmission
   password in the settings file, no outside services. It is meant for a
   box on your own network. What the page does guard against is other web
@@ -189,3 +201,9 @@ rules, BitTorrent v2.
   computer's global IPv6 address, which stalls them where IPv6 is
   advertised but does not route. Both are settings; the installer writes a
   fixed port and `"::"` (README, "Transmission").
+- Transmission has a download queue of its own, five by default. Past it,
+  downloads that `max_active` allows wait in Transmission with the status
+  "queued". Since 0.4.1 that wait is no stall (the stall timer used to
+  remove them), but they start only when Transmission lets them; the
+  installer turns its queues off in a new configuration, and an older one
+  needs that by hand.

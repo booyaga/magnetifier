@@ -9,7 +9,9 @@ transmission/
 *.sqlite3
 *.sqlite3-wal
 *.sqlite3-shm
+backups/
 *.log
+*.log.[0-9]
 capture/
 *.torrent
 .tmp/

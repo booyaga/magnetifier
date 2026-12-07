@@ -23,6 +23,11 @@ again, and a version for every rule, kept with what it decided (README,
 probe by piece and skips a torrent whose pieces alone blow the budget;
 section 0 has the Transmission 4.1 RPC change.
 
+Updated on 7 December 2026 at 0.4.1: three of section 1's small fixes are
+done (Transmission's queue, the `backup` command, the log's rotation), and
+the README says how to update an installed copy ("Updating"). The rest of
+section 1 is still open.
+
 ## How to use this plan
 
 - One step per branch and pull request, in the order below unless a reason
@@ -104,9 +109,9 @@ section 0 has the Transmission 4.1 RPC change.
   (Transmission's own queue), 4 downloading, 5 seed pending, 6 seeding. Time
   spent in 1, 2 or 3 is not a stall.
 - Transmission has its own download queue (`download-queue-enabled`, five
-  by default). If `max_active` exceeds it, the rest sit in status 3 until the
-  stall timer kills them. The installer should turn that queue off:
-  magnetifier is the queue.
+  by default). If `max_active` exceeds it, the rest sit in status 3. Until
+  0.4.1 the stall timer killed them there; now it waits, and `install.ps1`
+  turns both queues off in a new configuration: magnetifier is the queue.
 - `files-unwanted` after a magnet's metadata arrives leaves a window of a
   second where unwanted pieces download; metainfo adds select before the
   start. Probe-first relies on this selection.
@@ -163,10 +168,9 @@ section 0 has the Transmission 4.1 RPC change.
 
 Each is an hour or two and fixes something the first real run showed.
 
-1. Transmission's queue. Installer: `download-queue-enabled: false` and
-   `seed-queue-enabled: false`. `_tick_download`: while status is 1, 2 or 3,
-   move `last_change` forward so the stall timer does not run; log once when
-   a torrent waits in Transmission's queue.
+1. Transmission's queue: done in 0.4.1. The stall timer waits while a
+   torrent's status is 1, 2 or 3, `transmission-queue` is logged once, and
+   `install.ps1` turns both queues off in a new configuration.
 2. `check` as a doctor. Add: whether the machine has a global IPv6 address
    and whether an IPv6 connection to a known host succeeds within three
    seconds (warn when there is an address and no connection); Transmission's
@@ -175,11 +179,10 @@ Each is an hour or two and fixes something the first real run showed.
    each destination (`shutil.disk_usage`). Each line says what to do.
 3. Moves on Windows: retry up to three times over two seconds on
    `PermissionError`.
-4. A `backup` command: `VACUUM INTO` a dated copy next to the store, keep
-   the last few. Document the cron and Task Scheduler lines.
-5. Log size: rotate the `log` file at 50 MB keeping three, or document
-   journald on Linux and leave `log` empty there. Test that rotation keeps
-   the line being written.
+4. A `backup` command: done in 0.4.1 (README, "The store", with the cron
+   and Task Scheduler lines).
+5. Log size: done in 0.4.1. The `log` file rotates at 50 MB keeping three;
+   under systemd, journald, with `log` left empty.
 6. Page: per download, what explains a stall: peers connected, web seeds
    sending, rate, error string (`peersConnected`, `webseedsSendingToUs` join
    `DOWNLOAD_FIELDS`).
@@ -206,7 +209,8 @@ Traps
 - The daemon rewrites `settings.json` on exit. Edit it while the daemon is
   stopped, or change live settings with `transmission-remote`.
 - `staging_dir` is the daemon's `download-dir`; `incomplete-dir-enabled`
-  stays off.
+  stays off, and so do `download-queue-enabled` and `seed-queue-enabled`
+  (section 0).
 - Tool names: `7z` from the `7zip` package (new) or `p7zip-full` (old),
   `7zz` from upstream, `unrar` (non-free) or `unrar-free`, whose options
   differ (`find_tool` must not take `unrar-free` for `unrar`).
@@ -462,9 +466,9 @@ it because hooks run on their own thread.
   `PrivateTmp=yes`, `NoNewPrivileges=yes`.
 - The provider's acceptable-use policy on BitTorrent and the DHT; some
   forbid it. Decide before renting.
-- Backups of the store (section 1), logs to journald, a disk-space guard
-  (stop pushing when the staging disk is under a threshold; `check` warns),
-  time synchronised.
+- Backups of the store (`backup` from cron, with `--to` on another disk),
+  logs to journald, a disk-space guard (stop pushing when the staging disk
+  is under a threshold; `check` warns), time synchronised.
 - Bandwidth: `max_rps` for the crawler, Transmission's speed limits,
   `max_active`.
 
@@ -488,7 +492,7 @@ it because hooks run on their own thread.
 
 ## 11. How to verify: the recipes
 
-Unit tests: `python -m unittest discover -s tests` (219 tests, about 30
+Unit tests: `python -m unittest discover -s tests` (224 tests, about 30
 s). End to end: `python tools/e2e.py` (fake feed, fake Transmission that
 writes files; needs pyzmq). Page: `python tools/demo.py`. CI:
 `.github/workflows/ci.yml` runs the first two and both installers on

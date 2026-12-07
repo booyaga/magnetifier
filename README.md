@@ -39,7 +39,7 @@ order and the reasoning are in `DESIGN.md`; the next steps, with their
 designs and traps, in `PLAN.md`; the rules for working on it are in
 `AGENTS.md`. Contributions are wanted, and `AGENTS.md` says how.
 
-State of the project (version 0.4.0): working, tested with 219 unit tests
+State of the project (version 0.4.1): working, tested with 224 unit tests
 and an end-to-end run against a fake Transmission (in which a real hook
 process turns one download down), both run on Linux and Windows for every
 push, the page in a browser, real crawls of the DHT (a night of crawling
@@ -69,7 +69,7 @@ hooks/ask-model.py      a hook that asks a model of yours; its settings: hooks/a
 install.sh, install.ps1 the installers for Linux and Windows (see "Setting it up")
 rules.example.toml      the example settings and rules; copied to rules.toml on the first run (rules.toml is yours and not in Git)
 fixtures/sample.jsonl   eleven made-up torrents (fake hashes) for the tests and the fakes
-tests/                  unit tests:  python -m unittest discover -s tests   (219 tests, ~30 s)
+tests/                  unit tests:  python -m unittest discover -s tests   (224 tests, ~30 s)
 tools/fake_transmission.py  a stand-in for Transmission's RPC that "downloads" to a folder
 tools/fake_firehose.py  publishes a JSON-lines file over ZeroMQ, like magnetico would
 tools/e2e.py            fake feed -> magnetifier -> fake Transmission -> files on disk, checks everything
@@ -133,7 +133,8 @@ AGENTS.md               the goal, what must hold, how to check work, how to cont
    removed from Transmission with its data, and the torrent's folder with
    any leftovers (`.part` stubs of deselected files, padding, the rest) is
    deleted from the staging folder. Downloads with no progress for
-   `stall_hours` are removed too. When the crawler meets such a torrent
+   `stall_hours` are removed too (time spent in Transmission's own queue
+   does not count). When the crawler meets such a torrent
    in the DHT again, or one that never got its metadata, its rule takes it
    once more, at most `wake` times.
 
@@ -205,7 +206,7 @@ Python because the crawler opens a UDP socket, and one for Transmission.
 
 ### Transmission
 
-Two settings in Transmission's `settings.json` turned out to matter. Both
+Three settings in Transmission's `settings.json` matter. The first two
 were found on the first real run (Transmission 4.1.4 on Windows; the Linux
 daemon runs the same code):
 
@@ -220,6 +221,15 @@ daemon runs the same code):
   with an AAAA record and every web seed stalls, while peers over IPv4
   still work. With `::` the request is free to fall back to IPv4.
   `install.ps1` writes it; for the daemon add it by hand.
+- Turn Transmission's own queues off: `"download-queue-enabled": false`
+  and `"seed-queue-enabled": false`. magnetifier is the queue
+  (`max_active`). With Transmission's queue on, downloads past five (its
+  default) wait there with the status "queued": magnetifier does not
+  count that as a stall and logs `transmission-queue` once per torrent,
+  but they start only when Transmission lets them. `install.ps1` writes
+  both into a new configuration (since 0.4.1). For an older configuration
+  and for the daemon, add them by hand while Transmission is stopped: it
+  rewrites the file when it exits.
 
 Transmission numbers its torrents per session, so after a restart the same
 torrent can carry another number; magnetifier follows them by infohash and
@@ -228,6 +238,23 @@ Windows is a second instance with its own configuration folder and port; a
 Transmission you already use is left alone. Windows asks once whether
 Transmission may accept connections: allowing it lets peers reach you;
 downloading works either way.
+
+### Updating
+
+1. Stop magnetifier: Ctrl+C, or `sudo systemctl stop magnetifier`.
+2. `python magnetifier.py backup` ("The store").
+3. `git pull` in its folder. Your `rules.toml`, the hooks' settings, the
+   store, the log and the backups are not in Git, so a pull never touches
+   them.
+4. Start it again. A newer version brings the store up to date the first
+   time it opens it (0.4.0, for one, added three columns and hashed the
+   file sizes of everything stored, once); a new setting has its default
+   until you change it. `python magnetifier.py --version` says which
+   version you have; `check` shows the settings.
+
+To go back, check out the older version (`git log` lists them) and copy
+the backup back in ("The store"): an older version does not know what a
+newer one added to the store.
 
 ## The page
 
@@ -292,6 +319,7 @@ good rules stay in force.
 | `apply [--push]` | applies all rules to the untried history; counts only, unless `--push` |
 | `reset [--apply]` | clears the tried flags: everything not in Transmission may be taken again (`--apply`: and is, at once) |
 | `stats` | counts by decision from the store |
+| `backup [--to DIR] [--keep N]` | a checked copy of the store, safe while `run` is running, in `backups/` next to the store or in `--to`; keeps the newest `--keep` (5; 0 keeps all) and deletes older copies of this store, nothing else; one JSON line out ("The store") |
 | `find [words …] [--files] [--rule R] [--decision D] [--label relevant\|irrelevant\|any] [--label-rule R] [--type jpg,png] [--min-size S] [--max-size S] [--days N] [--rule-version V] [--same-files HASH] [--limit N]` | searches the store: one JSON line per torrent, newest first, with its magnet link; every word must be in the name (`--files`: or in a file path); `--rule-version`: what that version of a rule decided; `--same-files`: the other torrents with exactly the same file sizes; blocked torrents never come out; exits 1 when nothing is found |
 | `versions [RULE]` | every version of the rules the store has kept: its definition, when it was first seen, what it decided, and whether it is the one in force |
 | `label HASH relevant\|irrelevant\|clear [--rule R] [--note TEXT]` | marks a stored torrent relevant or irrelevant to a rule (by default the rule that took it) |
@@ -303,10 +331,13 @@ Global options: `-c FILE` (another `rules.toml`), `--db FILE` (another
 store). Every event is one JSON line on stdout (and in `log` if set):
 `start`, `crawler-start`, `crawler-stop`, `blocked`, `match`, `added`,
 `selected`, `dup`, `rejected`, `metadata-timeout`, `gone`, `renumbered`, `done`,
-`stalled`, `woken`, `post-start`, `post`, `post-done`, `refetch`, `hook`,
-`labelled`, `pruned`, `rules-saved`, `rules-reloaded`, `settings-saved`,
-`history-applied`, `tried-reset`, `error`; `seen` for every torrent with
-`--log-all`. A status line goes to stderr every minute.
+`stalled`, `transmission-queue`, `woken`, `post-start`, `post`, `post-done`,
+`refetch`, `hook`, `labelled`, `pruned`, `rules-saved`, `rules-reloaded`,
+`settings-saved`, `history-applied`, `tried-reset`, `error`; `seen` for
+every torrent with `--log-all`. A status line goes to stderr every minute.
+The `log` file rotates at 50 MB and keeps three old ones (`.1` is the
+newest), each line whole in one file. Under systemd, journald keeps
+stdout already, so `log` can stay empty there.
 
 Every capability is a command first, with JSON out where a script would
 read it; the page and the hooks build on the same functions. A script or
@@ -325,7 +356,8 @@ for every setting; the defaults with one-line explanations are at the top
 of `config.py`.
 
 - `[magnetifier]`: `db`, `web`, `web_hosts` (host names besides this
-  machine's own under which the page may be reached), `log`, `log_all`,
+  machine's own under which the page may be reached), `log` (a file that
+  keeps the events too; rotated at 50 MB), `log_all`,
   `commit_every`, `history_days` (drop untried torrents older than this;
   0, the default, keeps everything).
 - `[crawler]`: `enabled`, `port`, `max_rps`, `fetch_concurrency`,
@@ -408,7 +440,11 @@ later rules, "Apply rules to seen torrents" and `rerun`, until the flags
 are reset.
 
 `metadata_timeout` (default 600 s) bounds the wait for a magnet's metadata;
-after it the torrent is removed and marked `nometa`. Torrents still in
+after it the torrent is removed and marked `nometa`. `stall_hours`
+(default 48) removes a download that made no progress for that long,
+with its data, and marks it `stalled`; time a torrent spends checking its
+data or waiting in Transmission's own download queue does not count
+(`transmission-queue` is logged once when it waits there). Torrents still in
 Transmission when magnetifier restarts are picked up again. A torrent
 removed from Transmission by hand is marked `gone`.
 
@@ -476,7 +512,7 @@ no hooks.
 What a hook gets (fields are only ever added, never renamed):
 
 ```json
-{"hook": "before_download", "magnetifier": {"version": "0.4.0"},
+{"hook": "before_download", "magnetifier": {"version": "0.4.1"},
  "torrent": {"infohash": "…", "name": "…", "size": 1234, "files_known": true,
              "files": [{"index": 0, "path": "…", "size": 1234, "type": "iso", "wanted": true}]},
  "rule": {"name": "linux-iso", "label": "", "action": "download"},
@@ -594,6 +630,31 @@ torrent that is not in Transmission untried again, including torrents
 that were downloaded and moved: the rules then take them again, which
 means re-downloads. That is what the warning on the page says.
 
+`backup` copies the store while `run` keeps going: SQLite's `VACUUM INTO`
+reads one consistent snapshot and leaves the store as it is (0.9 s for a
+414 MB store of 100,000 made-up torrents on a desktop PC, the store in the
+disk cache). The copy goes to `backups/` next to the store, or to `--to
+DIR` (another disk is better), named with the date and time
+(`magnetifier-20261207-040000.sqlite3`), and is checked with `PRAGMA
+quick_check` before the oldest copies beyond `--keep` (5) are deleted;
+only files named like a copy of this store are ever deleted. Every night
+at four, on Linux (`crontab -e`):
+
+```
+0 4 * * * cd /path/to/magnetifier && .venv/bin/python magnetifier.py backup
+```
+
+and on Windows, in PowerShell (the task runs while you are logged in):
+
+```
+$a = New-ScheduledTaskAction -Execute "C:\path\to\magnetifier\.venv\Scripts\python.exe" -Argument "magnetifier.py backup" -WorkingDirectory "C:\path\to\magnetifier"
+Register-ScheduledTask -TaskName magnetifier-backup -Action $a -Trigger (New-ScheduledTaskTrigger -Daily -At 4am)
+```
+
+To restore a copy: stop magnetifier, move the store and its `-wal` and
+`-shm` files aside, copy the backup in under the store's name, and start
+it again.
+
 ## Testing with real torrents
 
 Download an official `.torrent` (Ubuntu's are on ubuntu.com; Doom
@@ -615,14 +676,15 @@ python magnetifier.py hook before_download ubuntu-24.04.1-desktop-amd64.iso.torr
 
 ## What was and was not tested
 
-- Unit tests (219, `tests/`): tokenizer and keywords, the blacklist, file
+- Unit tests (224, `tests/`): tokenizer and keywords, the blacklist, file
   filters and rule evaluation; bencode, magnet and `.torrent` parsing;
   `rules.toml` read/write/reload and refusals; the store and its
   migration; post-processing with real files in temporary folders (moves
   by type, structure kept or flattened, collisions, extraction with one
   attempt per method, multi-part deletion, cleanup); the engine against a
   fake Transmission (metainfo and magnet paths, rejection, `nometa`,
-  `done` with and without post-processing, stall, seed mode, `gone`,
+  `done` with and without post-processing, stall, a wait in
+  Transmission's own queue (no stall, logged once), seed mode, `gone`,
   `dup`, errors, resume after restart, torrents numbered anew by a
   restarted Transmission, dry-run, log-only rules, the queue, manual
   pushes, `max_active`, history apply and reset, which torrents keep their
@@ -642,8 +704,12 @@ python magnetifier.py hook before_download ubuntu-24.04.1-desktop-amd64.iso.torr
   cap, a rule gone, another copy taken meanwhile, "ask me first" asking
   again, a dry engine); rule versions (what changes a version and what does
   not, the version a torrent keeps while the rule changes, `versions`,
-  `find --rule-version`); a 0.3.0 store opened by 0.4.0; and the crawler's
-  message handling with a fake BEP 9 peer.
+  `find --rule-version`); a 0.3.0 store opened by 0.4.0; the log's
+  rotation (every line whole in one file, the old files kept, a file
+  another program holds open); `backup` (a consistent copy while another
+  connection holds an unfinished write, the check, the oldest copies
+  removed and nothing else); and the crawler's message handling with a
+  fake BEP 9 peer.
 - `tools/e2e.py` passes: eleven fixture torrents through the fake feed and
   the shipped rules into the fake Transmission, which writes the files;
   magnetifier moves ISOs and the zip to their routes, extracts the zip,
@@ -690,9 +756,11 @@ python magnetifier.py hook before_download ubuntu-24.04.1-desktop-amd64.iso.torr
   server), hooks under a real Transmission (only the fake), a `zmq://` or
   `sqlite:` feed against a real magnetico, the refetch of a dropped info
   dict against the real DHT, a Transmission restart under a real run
-  (the renumbering is covered by the unit tests), and a second chance in a
+  (the renumbering is covered by the unit tests), a second chance in a
   real crawl (the crawler's signal and the engine's answer are tested
-  apart, each with a stand-in for the other).
+  apart, each with a stand-in for the other), Transmission's own queue
+  under a real Transmission (only the fake's status), and an update of an
+  installed copy by the steps under "Updating".
 
 ## Not in this version
 
