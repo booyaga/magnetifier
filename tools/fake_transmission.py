@@ -14,12 +14,21 @@ stub for unwanted files), so post-processing has something to move.
 
     python tools/fake_transmission.py --port 9091 --fixture fixtures/sample.jsonl --staging .tmp/staging
 
+It also stands in for the daemon of magnetifier's own Transmission
+(own_transmission.py): with --config-dir it takes its port and download
+folder from settings.json there, as transmission-daemon does, and reports
+the folder in session-get; --version answers like the daemon; session-close
+makes it quit. --ignore-close, --die-after and --fake-version are for tests
+of what goes wrong.
+
 GET /state returns everything it holds, for checks.
 """
 import argparse
 import json
+import os
 import shutil
 import sys
+import threading
 import time
 import urllib.parse
 import zipfile
@@ -31,7 +40,8 @@ import bencode as bc  # noqa: E402
 
 SESSION_ID = "fake-session-id-1"
 STATE = {"next_id": 1, "torrents": {}, "by_hash": {}, "fixture": {}, "fixture_by_name": {}, "metadata_delay": 2.0,
-         "download_seconds": 40.0, "staging": None, "removed": []}
+         "download_seconds": 40.0, "staging": None, "removed": [], "config_dir": None, "version": "fake 0.2",
+         "ignore_close": False, "server": None}
 
 
 def add_torrent(args: dict) -> dict:
@@ -153,8 +163,15 @@ def ids_of(args: dict) -> list[int]:
 
 def dispatch(method: str, args: dict) -> dict:
     if method == "session-get":
-        return {"version": "fake 0.2", "rpc-version": 17, "rpc-version-minimum": 1,
-                "download-dir": STATE["staging"] or "/downloads"}
+        out = {"version": STATE["version"], "rpc-version": 17, "rpc-version-minimum": 1,
+               "download-dir": STATE["staging"] or "/downloads"}
+        if STATE["config_dir"]:
+            out["config-dir"] = STATE["config_dir"]
+        return out
+    if method == "session-close":
+        if not STATE["ignore_close"]:     # answer first, then quit, as the daemon does
+            threading.Timer(0.2, STATE["server"].shutdown).start()
+        return {}
     if method == "torrent-add":
         return add_torrent(args)
     if method == "torrent-get":
@@ -247,11 +264,37 @@ def main() -> int:
     ap.add_argument("--metadata-delay", type=float, default=2.0)
     ap.add_argument("--download-seconds", type=float, default=40.0)
     ap.add_argument("--staging", help="write the files here when a download completes")
+    # as the daemon of magnetifier's own Transmission
+    ap.add_argument("--config-dir", help="take rpc-port and download-dir from settings.json here")
+    ap.add_argument("--foreground", action="store_true", help="accepted, as the daemon's")
+    ap.add_argument("--log-level", help="accepted, as the daemon's")
+    ap.add_argument("--version", action="store_true", help="say which version it is, like transmission-daemon")
+    ap.add_argument("--fake-version", default="", help="the version it claims (default: magnetifier's pinned one)")
+    ap.add_argument("--ignore-close", action="store_true", help="answer session-close without quitting")
+    ap.add_argument("--die-after", type=float, default=0.0, help="quit with exit code 5 after this many seconds")
     args = ap.parse_args()
     for stream in (sys.stdout, sys.stderr):          # torrent names on a cp1252 console
         stream.reconfigure(encoding="utf-8", errors="replace")
+    if args.version or args.config_dir:
+        if args.fake_version:
+            pinned = args.fake_version
+        else:
+            sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+            from own_transmission import VERSION as pinned
+        STATE["version"] = f"{pinned} (fake)"
+        if args.version:
+            print(f"transmission-daemon {STATE['version']}", file=sys.stderr)
+            return 0
     STATE["metadata_delay"] = args.metadata_delay
     STATE["download_seconds"] = args.download_seconds
+    STATE["ignore_close"] = args.ignore_close
+    if args.config_dir:
+        settings = json.loads((Path(args.config_dir) / "settings.json").read_text(encoding="utf-8"))
+        args.port = int(settings["rpc-port"])
+        args.staging = settings.get("download-dir") or args.staging
+        STATE["config_dir"] = args.config_dir
+    if args.die_after:
+        threading.Timer(args.die_after, lambda: os._exit(5)).start()
     if args.staging:
         STATE["staging"] = str(Path(args.staging).resolve())
         Path(STATE["staging"]).mkdir(parents=True, exist_ok=True)
@@ -265,6 +308,7 @@ def main() -> int:
                 STATE["fixture"][t.infohash] = {"name": t.name, "files": t.files}
                 STATE["fixture_by_name"][t.name] = STATE["fixture"][t.infohash]   # for randomised hashes
     srv = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    STATE["server"] = srv
     print(f"[fake_transmission] listening on http://127.0.0.1:{args.port}/transmission/rpc "
           f"(metadata after {args.metadata_delay}s, download {args.download_seconds}s, "
           f"{len(STATE['fixture'])} fixture hashes, staging {STATE['staging'] or 'none'})", file=sys.stderr, flush=True)

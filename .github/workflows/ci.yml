@@ -37,3 +37,26 @@ jobs:
       - name: installer (Windows PowerShell 5.1)
         if: runner.os == 'Windows'
         run: powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1 -Python (Get-Command python).Source
+
+  # magnetifier's own Transmission for real: the pinned release fetched and
+  # checked against its hash, built from source on Linux and unpacked from
+  # the MSI on Windows, then started, checked and stopped by run.
+  own-transmission:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: build tools (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y build-essential cmake pkg-config libcurl4-openssl-dev libssl-dev
+      - name: transmission install
+        run: python magnetifier.py transmission install
+      - name: run starts, checks and stops it
+        run: python tools/own_check.py

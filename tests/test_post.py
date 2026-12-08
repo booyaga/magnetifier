@@ -1,3 +1,4 @@
+import os
 import subprocess
 import sys
 import tarfile
@@ -288,6 +289,23 @@ class RunJobTests(unittest.TestCase):
         res = run_job(job, self.downloads, transmission, self.tr)
         self.assertTrue(res["ok"], res)
         self.assertTrue((self.dest / "DOOM1.WAD").is_file())
+
+    def test_relative_folders_come_from_the_rules_folder(self):
+        """destination, route folders and staging_dir_local are relative to rules.toml
+        (cfg_dir), not to the folder run was started in."""
+        job = self.doom()
+        elsewhere = self.dir / "elsewhere"
+        elsewhere.mkdir()
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(elsewhere)
+        downloads = {**self.downloads, "destination": "dest", "routes": [{"types": ["zip"], "dir": "zips"}]}
+        job.download_dir = "/remote/downloads"
+        transmission = {"staging_dir": "/remote/downloads", "staging_dir_local": "staging"}
+        res = run_job(job, downloads, transmission, self.tr, cfg_dir=str(self.dir))
+        self.assertTrue(res["ok"], res)
+        self.assertTrue((self.dest / "DOOM1.WAD").is_file())
+        self.assertTrue((self.dir / "zips" / "doom19s" / "doom19s.txt").is_file())
+        self.assertEqual(list(elsewhere.iterdir()), [], "nothing where run was started")
 
     def test_transmission_error_is_noted(self):
         job = self.doom()

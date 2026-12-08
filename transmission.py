@@ -34,6 +34,7 @@ class Transmission:
                 with urllib.request.urlopen(req, timeout=self.timeout) as r:
                     payload = json.loads(r.read().decode("utf-8"))
             except urllib.error.HTTPError as e:
+                e.close()       # its connection; left open, it is a ResourceWarning when collected
                 if e.code == 409 and attempt == 0:
                     self.session_id = e.headers.get("X-Transmission-Session-Id")
                     continue

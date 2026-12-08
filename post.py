@@ -187,12 +187,22 @@ class PostJob:
     submitted_at: float = field(default_factory=time.time)
 
 
-def _effective(job: PostJob, downloads: dict) -> dict:
+def from_config_dir(p: str, cfg_dir: str) -> str:
+    """A folder from rules.toml as magnetifier uses it: a relative one is taken from
+    the folder of rules.toml, like every path there, not from wherever run started."""
+    if not p or not cfg_dir or Path(p).is_absolute():
+        return p
+    return str((Path(cfg_dir) / p).resolve())
+
+
+def _effective(job: PostJob, downloads: dict, cfg_dir: str = "") -> dict:
     r = job.rule
+    routes = list((r.routes if r else []) or []) + list(downloads.get("routes") or [])
     return {
         "mode": (r.move if r and r.move else str(downloads.get("move") or "by_type")),
-        "destination": (r.destination if r and r.destination else str(downloads.get("destination") or "")),
-        "routes": list((r.routes if r else []) or []) + list(downloads.get("routes") or []),
+        "destination": from_config_dir(r.destination if r and r.destination
+                                       else str(downloads.get("destination") or ""), cfg_dir),
+        "routes": [dict(x, dir=from_config_dir(str(x.get("dir") or ""), cfg_dir)) for x in routes],
         "keep_structure": (r.keep_structure if r and r.keep_structure is not None
                            else bool(downloads.get("keep_structure", False))),
         "extract": (r.extract if r and r.extract is not None else bool(downloads.get("extract", True))),
@@ -248,10 +258,11 @@ def run_job(job: PostJob, downloads: dict, transmission: dict, tr: Transmission 
             version: str = "") -> dict:
     """Runs the after_download hook, moves, extracts, cleans, runs the after_move
     hook. Returns a result dict that the store keeps."""
-    eff = _effective(job, downloads)
+    eff = _effective(job, downloads, cfg_dir)
     res: dict = {"ok": False, "mode": eff["mode"], "moved": [], "extracted": [], "deleted": [], "errors": [],
                  "removed": False, "cleaned": False, "note": "", "started": int(time.time())}
-    staging = local_path(job.download_dir, transmission.get("staging_dir", ""), transmission.get("staging_dir_local", ""))
+    staging = local_path(job.download_dir, transmission.get("staging_dir", ""),
+                         from_config_dir(transmission.get("staging_dir_local", ""), cfg_dir))
     files = [str(staging / job.files[i][0]) for i in job.wanted if 0 <= i < len(job.files)]
     r = _post_hook("after_download", job, hooks, cfg_dir, version, {"staging": str(staging), "files": files}, res, log)
     if r is not None and r.acted == "no":

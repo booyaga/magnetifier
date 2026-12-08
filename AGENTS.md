@@ -36,13 +36,16 @@ The end state we are working towards, in order of distance:
    the hooks, it is optional, and the app never calls a model on its own.
    The first piece is `hooks/ask-model.py`, a hook that asks the user's
    model whether a find is what a rule is looking for.
-4. **No hard dependency on Transmission.** Transmission is the downloader
-   today because it is good at it and it is behind a clear RPC. The crawler
-   and the rules are already ours; a downloader of our own comes when
-   someone with the skill and the budget for it joins. Until then every
-   feature goes through the Transmission adapter, so that swapping it later
-   is one module, not a rewrite. We are not reinventing the DHT or the
-   wire protocol for its own sake.
+4. **Transmission stays the downloader, as magnetifier's own.** Transmission
+   downloads because it is good at it and it is behind a clear RPC. Since
+   0.5.0 magnetifier runs a copy of its own, one pinned release that `run`
+   starts and stops (`own_transmission.py`), so the downloader it drives is
+   the one it was tested with, whatever else the user has installed.
+   Transmission's license allows a patch where one is ever needed. A
+   downloader of our own is no longer planned. Every feature still goes
+   through the adapter (`transmission.py`), so that another client is one
+   module, not a rewrite. We are not reinventing the DHT or the wire
+   protocol for its own sake.
 
 Nothing above is a promise of dates. The order is the priority.
 
@@ -56,7 +59,10 @@ written down in `DESIGN.md`, not by accident.
   needs a very good reason; "it saved me an hour" is not one.
 - **No outside services.** Nothing phones home, nothing fetches from a
   website, no telemetry, no update checks. A hook or the user's agent may
-  call whatever the user configured; the app itself does not.
+  call whatever the user configured; the app itself does not. The one
+  exception is `transmission install`: it fetches the pinned Transmission
+  release from Transmission's own GitHub page and checks its size and
+  hash, and only when the user runs it (directly or through an installer).
 - **The page is one file**, `web/index.html`, no build step, no framework.
   Every setting in `rules.toml` must be editable on the page, and the page
   must work without a login on a box on the user's own network. What stands
@@ -111,9 +117,10 @@ written down in `DESIGN.md`, not by accident.
   step. Start the next step from there unless the person you work for says
   otherwise. Then read the module you are touching. The modules are small
   on purpose: `crawler.py`, `matching.py`, `config.py`, `store.py`,
-  `transmission.py`, `post.py`, `hookrun.py`, `probe.py`, `magnetifier.py`
-  (engine and commands), `webui.py`, `web/index.html`, and the shipped
-  hooks in `hooks/`.
+  `transmission.py`, `own_transmission.py` (the pinned Transmission: its
+  install, start and stop), `post.py`, `hookrun.py`, `probe.py`,
+  `magnetifier.py` (engine and commands), `webui.py`, `web/index.html`,
+  and the shipped hooks in `hooks/`.
 - Keep the shape: a new capability is a new module or a new section of
   `rules.toml` with defaults, a page section, tests, and a paragraph in the
   README. If it changes a decision above, a paragraph in `DESIGN.md` too.
@@ -130,14 +137,17 @@ Say in your pull request what you ran. All three of these exist and are
 quick:
 
 ```
-python -m unittest discover -s tests     # unit tests (about 30 seconds)
+python -m unittest discover -s tests     # unit tests (about a minute)
 python tools/e2e.py                      # fake feed -> engine -> fake Transmission -> files on disk (needs pyzmq)
 python tools/demo.py --port 5190         # the page on moving fake data, for anything that touches it
+python tools/own_check.py                # run with the real pinned daemon (after transmission install)
 ```
 
-They must pass before a pull request is opened. GitHub Actions runs the
+They must pass before a pull request is opened; the last one when your
+change touches magnetifier's own Transmission. GitHub Actions runs the
 first two and both installers on Ubuntu and Windows for every push and
-pull request; a change that passes on one system only is not done. If your change touches
+pull request, and `transmission install` with `tools/own_check.py` on
+both; a change that passes on one system only is not done. If your change touches
 Transmission or the DHT, say whether you ran it against the real thing; most
 of the project has only been proven against the fakes and short real
 crawls, and that is a fact to state, not hide. Do not run long or
@@ -179,9 +189,9 @@ too (in `hooks/`, with a test), real-world reports from a box with a real
 Transmission, above all on Linux.
 
 What will be declined: new dependencies without a strong reason, outside
-services of any kind, a login system, a second downloader before the first
-is proven, anything that weakens the blacklist defaults, anything that
-makes the app decide what content is "good".
+services of any kind, a login system, a downloader of our own (the pinned
+Transmission gives that control), anything that weakens the blacklist
+defaults, anything that makes the app decide what content is "good".
 
 ## For agents in particular
 

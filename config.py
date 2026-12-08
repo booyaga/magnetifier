@@ -49,11 +49,13 @@ CRAWLER = {
 }
 
 TRANSMISSION = {
+    "own": False,                    # run magnetifier's own Transmission (transmission install); false = one of yours at url
     "url": "http://127.0.0.1:9091/transmission/rpc",
     "user": "",
     "password": "",
-    "staging_dir": "",               # where Transmission downloads to ("" = its own default)
-    "staging_dir_local": "",         # the same folder as magnetifier sees it ("" = same path)
+    "staging_dir": "",               # where Transmission downloads to ("" = its own default; own: transmission/downloads)
+    "staging_dir_local": "",         # the same folder as magnetifier sees it ("" = same path; empty with own)
+    "peer_port": 51424,              # own: its port for peers, TCP and UDP
 }
 
 DOWNLOADS = {
@@ -293,6 +295,15 @@ def check_section(section: str, values: dict) -> dict:
                 raise ValueError(f"[downloads] {k} must not be negative")
     if section == "hooks" and out["timeout"] <= 0:
         raise ValueError("[hooks] timeout must be above 0")
+    if section == "transmission":
+        if not 1 <= out["peer_port"] <= 65535:
+            raise ValueError("[transmission] peer_port must be between 1 and 65535")
+        if out["own"]:
+            from own_transmission import parse_url
+            parse_url(out["url"])       # on this machine, with a port, ending in /rpc
+            if out["staging_dir_local"]:
+                raise ValueError("[transmission] staging_dir_local is for a Transmission on another machine; "
+                                 "leave it empty with own = true")
     if section == "crawler":
         for k in ("max_rps", "fetch_concurrency", "fetch_timeout", "fetch_peers", "max_fetch_queue"):
             if out[k] <= 0:
@@ -406,7 +417,9 @@ FILE_HEADER = """# magnetifier settings and rules. Paths are relative to this fi
 SECTION_HELP = {
     "magnetifier": "",
     "crawler": "# Our own DHT crawler. source adds an outside feed (magnetico zmq://, jsonl:FILE, sqlite:FILE).",
-    "transmission": "# staging_dir is where Transmission downloads; staging_dir_local the same folder as this program sees it.",
+    "transmission": ("# own = true: run starts and stops magnetifier's own Transmission (python magnetifier.py transmission\n"
+                     "# install puts it in place) on url, with peer_port; own = false: a Transmission of yours at url.\n"
+                     "# staging_dir is where it downloads; staging_dir_local the same folder as this program sees it."),
     "downloads": "# Timers, limits and what happens to the files when a download is done.",
     "hooks": ("# Your own programs, with JSON on stdin; the exit code is the verdict: 0 yes, 10 no, 20 ask.\n"
               "# A rule may set before_download / after_download / after_move itself ([] = none for it)."),

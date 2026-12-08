@@ -39,13 +39,17 @@ max_fetch_queue = 1000
 bootstrap = ["router.bittorrent.com:6881", "dht.transmissionbt.com:6881", "router.utorrent.com:6881", "dht.libtorrent.org:25401", "dht.aelitis.com:6881"]
 source = ""
 
-# staging_dir is where Transmission downloads; staging_dir_local the same folder as this program sees it.
+# own = true: run starts and stops magnetifier's own Transmission (python magnetifier.py transmission
+# install puts it in place) on url, with peer_port; own = false: a Transmission of yours at url.
+# staging_dir is where it downloads; staging_dir_local the same folder as this program sees it.
 [transmission]
-url = "http://127.0.0.1:9091/transmission/rpc"
+own = true
+url = "http://127.0.0.1:9092/transmission/rpc"
 user = ""
 password = ""
 staging_dir = ""
 staging_dir_local = ""
+peer_port = 51424
 
 # Timers, limits and what happens to the files when a download is done.
 [downloads]

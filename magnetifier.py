@@ -29,6 +29,8 @@ Python 3.11 or newer, standard library only (pyzmq only for a magnetico feed).
     python magnetifier.py score [rule]          # the rules against the labels
     python magnetifier.py hook <hook> <magnet | infohash | file.torrent | JSON line> [--rule R]
     python magnetifier.py probe-plan <infohash | file.torrent> [--max-file-size 8M] [--type nfo,jpg] [--budget 64M]
+    python magnetifier.py transmission install [--force]   # magnetifier's own Transmission, pinned (own_transmission.py)
+    python magnetifier.py transmission status
 
 Every capability is a command first; the page, the hooks and any agent
 build on these and on the store, never the other way round (AGENTS.md).
@@ -62,13 +64,15 @@ from crawler import Crawler
 from hookrun import HOOK_POINTS, HookResult, HookWorker, hook_argv, make_payload, run_hook
 from matching import (MANUAL_RULE, FileCheck, Match, Rule, Torrent, check_files, evaluate, first_match, human,
                       parse_size)
+import own_transmission
+from own_transmission import OwnTransmission, OwnTransmissionError
 from post import PostJob, PostWorker
 from probe import info_dict, plan_probe
 from store import (ACTIVE, ALL_DECISIONS, IN_TRANSMISSION, UNTRIED, WAKE_FROM, KnownHashes, Store,  # noqa: F401
                    Stored, sizes_hash)
 from transmission import Transmission, TransmissionError
 
-__version__ = "0.4.1"
+__version__ = "0.5.0"
 
 # Decisions for which a torrent's info dict is kept in the store (a rule took it).
 KEEP_INFO = {"pending", "queued", "waiting", "judging"}
@@ -210,7 +214,10 @@ class Pusher:
         (tick). Returns the decision stored."""
         rule = match.rule
         labels = [rule.label] if rule.label else []
-        staging = self.cfg_get().transmission.get("staging_dir", "")
+        cfg = self.cfg_get()
+        staging = cfg.transmission.get("staging_dir", "")
+        if staging and cfg.transmission.get("own"):
+            staging = cfg.resolve(staging)    # our own daemon runs here: relative to rules.toml, like every path
         now = time.monotonic()
         try:
             if metainfo is not None:
@@ -435,7 +442,7 @@ class Pusher:
 
 class Engine:
     def __init__(self, cfg: Config, store: Store, log: Log, pusher: Pusher | None,
-                 dry: bool = False, log_all: bool = False):
+                 dry: bool = False, log_all: bool = False, defer: bool = False):
         self.cfg = cfg
         self.rules = cfg.rules
         self.store = store
@@ -443,7 +450,10 @@ class Engine:
         self.pusher = pusher
         if pusher is not None:
             pusher.cfg_get = lambda: self.cfg
-        self.dry = dry or pusher is None
+        # defer: a match to be taken waits in the store as "waiting", and run pushes it. The push
+        # commands do this with magnetifier's own Transmission, which runs only while run runs.
+        self.defer = defer and pusher is None and not dry
+        self.dry = dry or (pusher is None and not self.defer)
         self.log_all = log_all
         self.counts: Counter = Counter()
         self.lock = threading.RLock()          # the web page's threads take it around store/pusher use
@@ -495,7 +505,7 @@ class Engine:
             return "queued"
         if self.dry:
             return "dry"
-        if self.max_active_reached():
+        if self.defer or self.max_active_reached():
             return "waiting"
         return "pending"
 
@@ -1046,7 +1056,10 @@ class Engine:
         if self.known:
             self.known.close()
 
-    def run(self, exit_after: float | None = None, status_every: float = 60.0) -> None:
+    def run(self, exit_after: float | None = None, status_every: float = 60.0,
+            alive: Callable[[], bool] | None = None) -> None:
+        """The loop, until Ctrl+C, exit_after, or alive() says no (checked once a
+        second: magnetifier's own Transmission has quit)."""
         start = last_status = last_tick = time.monotonic()
         try:
             while True:
@@ -1059,6 +1072,8 @@ class Engine:
                     self.drain(200)
                 now = time.monotonic()
                 if now - last_tick >= 1.0:
+                    if alive is not None and not alive():
+                        break
                     self.tick()
                     last_tick = now
                 if now - last_status >= status_every:
@@ -1223,16 +1238,39 @@ def score_rule(rule: Rule, store: Store, bl) -> dict:
 # Command line
 # --------------------------------------------------------------------------
 
-def _open(cfg: Config, args, need_transmission: bool) -> tuple[Store, Log, Pusher | None]:
+def _open(cfg: Config, args, need_transmission: bool, for_run: bool = False) -> tuple[Store, Log, Pusher | None]:
+    """The store, the log and, when something is to be sent, the pusher. With
+    magnetifier's own Transmission only run gets a pusher: that Transmission runs
+    while run runs, so the other commands hand their matches to run (_handed)."""
     db = args.db or cfg.resolve(cfg.magnetifier["db"])
     store = Store(db, float(cfg.magnetifier["commit_every"]))
     log = Log(cfg.resolve(cfg.magnetifier["log"]))
     pusher = None
-    if need_transmission:
+    if need_transmission and (for_run or not cfg.transmission.get("own")):
         tr = Transmission(cfg.transmission["url"], cfg.transmission.get("user", ""),
                           cfg.transmission.get("password", ""))
         pusher = Pusher(tr, store, log, lambda: cfg)
     return store, log, pusher
+
+
+def _hands_to_run(cfg: Config, push: bool) -> bool:
+    """Whether a push command leaves its matches as "waiting" for run to send."""
+    return bool(push and cfg.transmission.get("own"))
+
+
+def _handed(cfg: Config, n: int) -> None:
+    """Says what became of matches a push command left for run."""
+    if not n:
+        return
+    try:
+        own = OwnTransmission.from_config(cfg)
+        s = own.answers()
+        up = s is not None and own.is_ours(s)
+    except ValueError:
+        up = False
+    when = "run is running and sends them within seconds" if up else "run sends them when it starts"
+    print(f"[magnetifier] {n} torrent{'s' if n != 1 else ''} left as waiting for run: magnetifier's own Transmission "
+          f"runs only while run runs; {when}", file=sys.stderr)
 
 
 def _print_rule(r: Rule) -> None:
@@ -1273,66 +1311,156 @@ def _print_rule(r: Rule) -> None:
 
 def cmd_check(cfg: Config, args) -> int:
     print(f"config: {cfg.path}")
-    print(f"db: {cfg.resolve(cfg.magnetifier['db'])}")
+    print(f"db: {args.db or cfg.resolve(cfg.magnetifier['db'])}")
     c = cfg.crawler
     print(f"crawler: {'on' if c['enabled'] else 'off'} (max_rps {c['max_rps']}, {c['fetch_concurrency']} fetches at once)"
           f"{'  feed: ' + c['source'] if c['source'] else ''}")
     print(f"web: {cfg.magnetifier['web'] or '(off)'}")
     d = cfg.downloads
-    print(f"downloads: destination {d['destination'] or '(none: files stay in Transmission)'}; move {d['move']};"
-          f" extract {'on' if d['extract'] else 'off'}; stall after {d['stall_hours']} h; max_active {d['max_active'] or 'unlimited'}")
+    print(f"downloads: destination {cfg.resolve(d['destination']) or '(none: files stay in Transmission)'};"
+          f" move {d['move']}; extract {'on' if d['extract'] else 'off'}; stall after {d['stall_hours']} h;"
+          f" max_active {d['max_active'] or 'unlimited'}")
     for r in d["routes"]:
-        print(f"  route: {', '.join(r['types'])} -> {r['dir']}")
+        print(f"  route: {', '.join(r['types'])} -> {cfg.resolve(r['dir'])}")
     b = cfg.blacklist
     print(f"blacklist: {'on' if b['enabled'] else 'off'}, {len(b['words'])} words, {len(b['substrings'])} substrings,"
           f" {len(b['regex'])} regex, scope {b['scope']}")
     print(f"rules: {len(cfg.rules)}")
     for r in cfg.rules:
         _print_rule(r)
-    tr = Transmission(cfg.transmission["url"], cfg.transmission.get("user", ""), cfg.transmission.get("password", ""))
-    try:
-        s = tr.session()
-        print(f"transmission: {cfg.transmission['url']} -> version {s.get('version')} rpc {s.get('rpc-version')}"
-              f"; download-dir {s.get('download-dir')}")
-    except TransmissionError as e:
-        print(f"transmission: {cfg.transmission['url']} -> not reachable ({e})")
+    if cfg.transmission.get("own"):
+        _check_own(cfg)
+    else:
+        tr = Transmission(cfg.transmission["url"], cfg.transmission.get("user", ""),
+                          cfg.transmission.get("password", ""))
+        try:
+            s = tr.session()
+            print(f"transmission: {cfg.transmission['url']} -> version {s.get('version')} rpc {s.get('rpc-version')}"
+                  f"; download-dir {s.get('download-dir')}")
+        except TransmissionError as e:
+            print(f"transmission: {cfg.transmission['url']} -> not reachable ({e})")
     from post import find_tool
     print(f"archive tools: 7z {find_tool('7z', '7zz', '7za') or 'missing'}; unrar {find_tool('unrar') or 'missing'}"
           f" (zip and tar work without them)")
     return 0
 
 
+def _check_own(cfg: Config) -> None:
+    pinned = own_transmission.VERSION
+    own = OwnTransmission.from_config(cfg)
+    st = own.status()
+    print(f"transmission: magnetifier's own, pinned to {pinned}; {own.url}, peer port {own.peer_port}")
+    if st["installed"] is None:
+        print(f"  program: not installed ({st['program']}): run  python magnetifier.py transmission install")
+    else:
+        print(f"  program: {st['program']} ({st['installed']})")
+        if st["installed"] != pinned:
+            print(f"  warning: that is {st['installed']}, not the pinned {pinned}: "
+                  "run  python magnetifier.py transmission install --force")
+    print(f"  its settings and state: {st['config_dir']}; downloads: {st['download_dir']}; log: {st['log']}")
+    if st["running"]:
+        print(f"  running (version {st['version']}): run started it and stops it")
+    elif st["answers"]:
+        print(f"  warning: another Transmission answers on {own.url}; run will not start until it is gone or "
+              "[transmission] url names another port")
+    else:
+        print("  not running: run starts it and stops it again (--dry-run needs none)")
+
+
+def _signals_as_ctrl_c() -> Callable[[], None]:
+    """Signals that end run the way Ctrl+C does: in order, with magnetifier's own
+    Transmission stopped. On Linux SIGTERM (kill, or a service manager without
+    KillSignal=SIGINT) and SIGHUP (the terminal or the SSH session closed; left
+    ignored under nohup); on Windows Ctrl+Break. Returns what puts the previous
+    handlers back."""
+    if threading.current_thread() is not threading.main_thread():
+        return lambda: None
+    import signal
+
+    def interrupt(signum, frame):
+        raise KeyboardInterrupt
+
+    previous = {}
+    for name in ("SIGBREAK",) if os.name == "nt" else ("SIGTERM", "SIGHUP"):
+        sig = getattr(signal, name, None)
+        if sig is None or signal.getsignal(sig) is signal.SIG_IGN:
+            continue
+        previous[sig] = signal.signal(sig, interrupt)
+
+    def restore() -> None:
+        for sig, handler in previous.items():
+            if handler is not None:
+                signal.signal(sig, handler)
+    return restore
+
+
 def cmd_run(cfg: Config, args) -> int:
-    store, log, pusher = _open(cfg, args, need_transmission=not args.dry_run)
-    engine = Engine(cfg, store, log, pusher, dry=args.dry_run, log_all=args.log_all or cfg.magnetifier["log_all"])
-    resumed = pusher.resume(cfg.rules_by_name) if pusher else 0
-    if pusher:
-        engine.post = PostWorker(pusher.tr, log.event, engine.post_done, __version__)
-        pusher.post = engine.post
-        engine.post.start()
-        resumed += engine.resume_judging()
-    web = None if args.no_web else (args.web or cfg.magnetifier["web"])
-    server = None
-    if web:
-        import webui
-        server = webui.start(engine, web)
-    engine.start_sources(args.source, follow=args.follow, use_crawler=not args.no_crawler)
-    log.event("start", version=__version__, source=engine.source or "(none)", dry=engine.dry, rules=len(cfg.rules),
-              db=store.path, resumed=resumed, web=web or None)
-    if not engine.source:
-        print("[magnetifier] no source: the crawler is off and no feed is set", file=sys.stderr)
+    restore_signals = _signals_as_ctrl_c()
     try:
-        engine.run(exit_after=args.exit_after)
+        return _run(cfg, args)
+    finally:
+        restore_signals()
+
+
+def _run(cfg: Config, args) -> int:
+    store, log, pusher = _open(cfg, args, need_transmission=not args.dry_run, for_run=True)
+    own = None
+    if pusher and cfg.transmission.get("own"):
+        own = OwnTransmission.from_config(cfg)
+        try:
+            started = own.start()
+        except (OwnTransmissionError, KeyboardInterrupt) as e:
+            if own.alive():
+                own.stop()
+            msg = str(e) or "interrupted while magnetifier's own Transmission was starting"
+            log.event("error", where="transmission-start", error=msg)
+            print(f"[magnetifier] {msg}", file=sys.stderr)
+            store.close()
+            return 1
+        log.event("transmission-start", **started)
+        if not str(started.get("version") or "").startswith(own_transmission.VERSION):
+            print(f"[magnetifier] warning: magnetifier's own Transmission is {started.get('version')}, not the pinned "
+                  f"{own_transmission.VERSION}: python magnetifier.py transmission install --force", file=sys.stderr)
+    code = 0
+    server = None
+    try:        # from here on, whatever ends run stops magnetifier's own Transmission too
+        engine = Engine(cfg, store, log, pusher, dry=args.dry_run,
+                        log_all=args.log_all or cfg.magnetifier["log_all"])
+        resumed = pusher.resume(cfg.rules_by_name) if pusher else 0
+        if pusher:
+            engine.post = PostWorker(pusher.tr, log.event, engine.post_done, __version__)
+            pusher.post = engine.post
+            engine.post.start()
+            resumed += engine.resume_judging()
+        web = None if args.no_web else (args.web or cfg.magnetifier["web"])
+        if web:
+            import webui
+            server = webui.start(engine, web)
+        engine.start_sources(args.source, follow=args.follow, use_crawler=not args.no_crawler)
+        log.event("start", version=__version__, source=engine.source or "(none)", dry=engine.dry,
+                  rules=len(cfg.rules), db=store.path, resumed=resumed, web=web or None)
+        if not engine.source:
+            print("[magnetifier] no source: the crawler is off and no feed is set", file=sys.stderr)
+        engine.run(exit_after=args.exit_after, alive=own.alive if own else None)
     finally:
         if server:
             server.shutdown()
+        if own is not None:
+            if own.alive():
+                log.event("transmission-stop", how=own.stop())
+            else:   # it quit by itself: run stops too, and says why (a service manager starts both again)
+                code = 3
+                log.event("transmission-exit", code=own.returncode, log=str(own.log_path))
+                print(f"[magnetifier] magnetifier's own Transmission quit by itself (exit code {own.returncode}), so "
+                      f"run stops too. The end of {own.log_path}:\n{own.log_tail()}", file=sys.stderr)
         store.close()
-    return 0
+    return code
 
 
 def cmd_replay(cfg: Config, args) -> int:
     store, log, pusher = _open(cfg, args, need_transmission=args.push)
-    engine = Engine(cfg, store, log, pusher, dry=not args.push, log_all=args.log_all)
+    engine = Engine(cfg, store, log, pusher, dry=not args.push, log_all=args.log_all,
+                    defer=_hands_to_run(cfg, args.push))
     log.event("start", version=__version__, source=f"jsonl:{args.file}", dry=engine.dry, rules=len(cfg.rules),
               db=store.path)
     try:
@@ -1340,6 +1468,8 @@ def cmd_replay(cfg: Config, args) -> int:
         engine.wait_hooks()
     finally:
         store.close()
+    if engine.defer:
+        _handed(cfg, engine.counts["waiting"])
     return 0
 
 
@@ -1388,8 +1518,21 @@ def cmd_inject(cfg: Config, args) -> int:
     store, log, pusher = _open(cfg, args, need_transmission=True)
     try:
         store.note_rules([match.rule])
-        if not store.insert(torrent, match.rule.name, "pending", info=metainfo, version=match.rule.version):
-            store.set_decision(torrent.infohash, "pending", rule=match.rule.name, version=match.rule.version)
+        existing = store.get(torrent.infohash)
+        if pusher is None and existing is not None and existing.decision in IN_TRANSMISSION:
+            print(f"already in Transmission ({existing.decision}); nothing to hand to run")
+            return 0
+        first = "waiting" if pusher is None else "pending"      # waiting: for run (own Transmission)
+        if not store.insert(torrent, match.rule.name, first, info=metainfo, version=match.rule.version):
+            store.set_decision(torrent.infohash, first, rule=match.rule.name, version=match.rule.version)
+            if metainfo is not None and existing is not None and existing.info is None:
+                store.set_info(torrent.infohash, metainfo)
+        if pusher is None:
+            store.maybe_commit(force=True)
+            log.event("match", hash=torrent.infohash, name=torrent.name, rule=match.rule.name, decision="waiting",
+                      source="inject", version=match.rule.version)
+            _handed(cfg, 1)
+            return 0
         decision = pusher.push(torrent, match, metainfo)
         if decision == "pending":
             print("added; waiting for metadata (up to metadata_timeout) ...")
@@ -1406,7 +1549,7 @@ def cmd_rerun(cfg: Config, args) -> int:
         print(f"rerun: no rule named {args.rule!r}", file=sys.stderr)
         return 2
     store, log, pusher = _open(cfg, args, need_transmission=args.push)
-    matched = pushed = 0
+    matched = pushed = handed = 0
     try:
         store.note_rules([rule])
         for stored in list(store.iter_torrents(untried_only=not args.all)):
@@ -1419,7 +1562,12 @@ def cmd_rerun(cfg: Config, args) -> int:
             if not m:
                 continue
             matched += 1
-            if args.push and rule.action == "download":
+            if args.push and rule.action == "download" and pusher is None:     # own Transmission: run sends it
+                store.set_decision(t.infohash, "waiting", rule=rule.name, version=rule.version)
+                log.event("match", hash=t.infohash, name=t.name, rule=rule.name, decision="waiting", source="rerun",
+                          version=rule.version)
+                handed += 1
+            elif args.push and rule.action == "download":
                 full = store.get(t.infohash)
                 store.set_decision(t.infohash, "pending", rule=rule.name, version=rule.version)
                 pusher.push(t, m, full.info if full else None)
@@ -1434,12 +1582,13 @@ def cmd_rerun(cfg: Config, args) -> int:
     finally:
         store.close()
     print(f"rerun {rule.name!r}: {matched} match(es), {pushed} pushed", file=sys.stderr)
+    _handed(cfg, handed)
     return 0
 
 
 def cmd_apply(cfg: Config, args) -> int:
     store, log, pusher = _open(cfg, args, need_transmission=args.push)
-    engine = Engine(cfg, store, log, pusher, dry=not args.push)
+    engine = Engine(cfg, store, log, pusher, dry=not args.push, defer=_hands_to_run(cfg, args.push))
     try:
         out = engine.apply_history(push=args.push)
         engine.wait_hooks()
@@ -1448,12 +1597,14 @@ def cmd_apply(cfg: Config, args) -> int:
     finally:
         store.close()
     print(json.dumps(out, ensure_ascii=False))
+    if engine.defer:
+        _handed(cfg, out.get("decisions", {}).get("waiting", 0))
     return 0
 
 
 def cmd_reset(cfg: Config, args) -> int:
     store, log, pusher = _open(cfg, args, need_transmission=args.apply)
-    engine = Engine(cfg, store, log, pusher, dry=not args.apply)
+    engine = Engine(cfg, store, log, pusher, dry=not args.apply, defer=_hands_to_run(cfg, args.apply))
     try:
         out = engine.reset_tried(apply=args.apply)
         engine.wait_hooks()
@@ -1462,6 +1613,8 @@ def cmd_reset(cfg: Config, args) -> int:
     finally:
         store.close()
     print(json.dumps(out, ensure_ascii=False))
+    if engine.defer:
+        _handed(cfg, out.get("applied", {}).get("decisions", {}).get("waiting", 0))
     return 0
 
 
@@ -1696,6 +1849,33 @@ def cmd_probe_plan(cfg: Config, args) -> int:
     return 0 if p["files"] else 1
 
 
+def cmd_transmission(cfg: Config, args) -> int:
+    """magnetifier's own Transmission (own_transmission.py): `install` puts the pinned
+    release in place, the one command that fetches anything; `status` says what is
+    there and whether it answers. One JSON line out."""
+    pinned = own_transmission.VERSION
+    if args.action == "install":
+        try:
+            out = own_transmission.install(force=args.force, jobs=args.jobs)
+        except OwnTransmissionError as e:
+            print(f"[transmission] {e}", file=sys.stderr)
+            return 1
+        print(json.dumps(out, ensure_ascii=False))
+        if not cfg.transmission.get("own"):
+            print(f"[transmission] to use it, set own = true under [transmission] in {cfg.path}, with a url such as "
+                  f"{own_transmission.EXAMPLE_URL}", file=sys.stderr)
+        return 0
+    if cfg.transmission.get("own"):
+        st = OwnTransmission.from_config(cfg).status()
+    else:
+        home = own_transmission.default_home()
+        st = {"pinned": pinned, "program": str(own_transmission.program_path(home)),
+              "installed": own_transmission.installed_version(home)}
+    st["own"] = bool(cfg.transmission.get("own"))
+    print(json.dumps(st, ensure_ascii=False))
+    return 0 if st["installed"] == pinned else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -1799,6 +1979,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--type", action="append", help="only files of this type (nfo or jpg,png; repeatable)")
     p.add_argument("--budget", help="at most this much to download, e.g. 64M; the cheapest files first")
     p.set_defaults(fn=cmd_probe_plan)
+
+    p = sub.add_parser("transmission", help="magnetifier's own Transmission, pinned: install it, or see its status")
+    p.add_argument("action", choices=["install", "status"],
+                   help="install: fetch the pinned release, check its hash, unpack (Windows) or build (Linux); "
+                        "status: the program, its version, whether it answers")
+    p.add_argument("--force", action="store_true", help="install again even when the pinned version is in place")
+    p.add_argument("--jobs", type=int, default=0, help="Linux: compile jobs at once (default: CPUs, memory allowing)")
+    p.set_defaults(fn=cmd_transmission)
 
     args = ap.parse_args(argv)
     try:

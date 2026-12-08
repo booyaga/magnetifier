@@ -19,6 +19,34 @@ run downstream.
 - **Transmission stays the downloader**, behind its RPC. magnetifier adds,
   selects files, watches, removes. It does not speak BitTorrent for the
   data itself.
+- **magnetifier runs a Transmission of its own** (0.5.0): one release,
+  pinned in the code (4.1.4), fetched by `transmission install` from the
+  official release (the Windows MSI unpacked, the Linux source built) and
+  checked against its hash; started and stopped by `run`, with its own
+  settings, ports and folder, under the same user. So the Transmission
+  magnetifier talks to is the one it was tested with: no other version's
+  changes to follow, none of the user's settings in the way (a random peer
+  port, a queue of its own), no files owned by another user on Linux, and
+  a Transmission the user already has is left alone. `own = false` still
+  talks to any Transmission. This replaced the plan of a downloader of our
+  own: Transmission's license lets us ship and even patch a release, which
+  gives most of that control for a fraction of the work.
+- **Fetched only when asked.** `transmission install` is the one command
+  that downloads anything, and only the pinned file whose hash is in the
+  code. `run` never fetches; without the program it stops and says which
+  command to run.
+- **The daemon lives as long as `run`.** `run` asks it to quit however it
+  ends in order (Ctrl+C; Ctrl+Break on Windows; SIGTERM, or SIGHUP when the
+  terminal closes, on Linux); on Windows a job object ends it with `run`'s
+  process even when that is ended outright (a closed console window). A
+  daemon of ours that outlived a killed `run` is replaced by the next one.
+  Nothing restarts it inside magnetifier: if it dies, `run` stops with exit
+  code 3 and a service manager starts both again. The commands that push
+  from the command line hand their matches to `run` as `waiting` instead
+  of starting a Transmission of their own.
+- **GPL-3.0-or-later since 0.5.0** (MIT up to 0.4.1). Transmission is
+  GPLv2 or GPLv3; with magnetifier under GPLv3, a patched Transmission
+  could ship next to it under the same terms.
 - **Everything seen is kept** (name, file list, decision, a tried flag), so
   a new rule can start from history, and a torrent tried under one rule is
   never taken again by another unless the flags are reset on purpose. The
@@ -124,9 +152,9 @@ archaeologist. In order of distance: the most capable rule engine for the
 DHT behind a friendly page, with an advanced mode where a rule is a script
 in an ordinary language over a documented object; judgment downstream
 through hooks; an optional agent of the user's own on local models or a
-supplied key; and, last, a downloader of our own so that Transmission
-becomes one adapter among possible others. The steps below are the near
-part of that road.
+supplied key. Transmission stays the downloader, as magnetifier's own
+pinned copy (0.5.0); a downloader of our own is no longer planned. The
+steps below are the near part of that road.
 
 ## Planned
 
@@ -162,8 +190,7 @@ decisions are above.
 
 ## Later, when wanted
 
-A downloader of our own (so Transmission becomes one adapter), a
-qBittorrent adapter, notifications, re-uploads recognised by content
+A qBittorrent adapter, notifications, re-uploads recognised by content
 (the size hash misses single files of a whole number of MiB), peer-count
 rules, BitTorrent v2.
 
@@ -199,11 +226,42 @@ rules, BitTorrent v2.
   than the peer port and found nothing through the DHT; and left unset,
   `bind-address-ipv6` makes it bind trackers and web seeds to the
   computer's global IPv6 address, which stalls them where IPv6 is
-  advertised but does not route. Both are settings; the installer writes a
-  fixed port and `"::"` (README, "Transmission").
+  advertised but does not route. Both are settings; `run` writes a fixed
+  port and `"::"` for its own Transmission at every start (README,
+  "Transmission").
+- magnetifier's own Transmission is a 23 MB download on Windows and a
+  build of a few minutes on Linux, which needs a compiler and the
+  development packages of curl and OpenSSL. Without it `run` stops at once
+  and names the command that installs it; `--dry-run` needs no
+  Transmission at all.
+- Relative folders in `rules.toml` are taken from its folder. Until 0.5.0
+  `destination`, the route folders and `staging_dir_local` were taken from
+  the folder `run` was started in, which the first run of the own
+  Transmission (with a scratch `rules.toml` and `destination = "dest"`)
+  showed: the files went next to `magnetifier.py`. Absolute paths, which
+  the page and the earlier runs used, were never affected.
 - Transmission has a download queue of its own, five by default. Past it,
   downloads that `max_active` allows wait in Transmission with the status
   "queued". Since 0.4.1 that wait is no stall (the stall timer used to
-  remove them), but they start only when Transmission lets them; the
-  installer turns its queues off in a new configuration, and an older one
-  needs that by hand.
+  remove them), but they start only when Transmission lets them. `run`
+  turns both queues off in its own Transmission (0.5.0); a Transmission
+  of the user's (`own = false`) needs that by hand.
+- Transmission's DHT starts slowly from nothing: besides `dht.dat` (the
+  nodes it kept when it last quit with its DHT going) and a
+  `dht.bootstrap` file, it knows one bootstrap host, and it searches for a
+  torrent's peers only once it has a few nodes that answered. On the test
+  line, in two tries from an empty state, the pinned daemon's first peer
+  through the DHT came after 141 seconds, and the other time not within
+  five minutes; with the crawler's five bootstrap hosts in `dht.bootstrap`,
+  after 30 and 90 seconds, and fifty peers half a minute later. Torrents
+  the crawler finds come without trackers, so the DHT
+  is how they find peers, and `run` writes the file from `[crawler]
+  bootstrap` at every start: one list of bootstrap nodes for both.
+- Transmission 4.1.4 drops what a torrent's trackers send once its tracker
+  list has changed while it runs: `resetTorrent` in `announcer.cc` builds
+  the torrent's new announcer without the callback that hands tracker
+  replies to the torrent. A magnet gets there when its metadata arrives,
+  any torrent when its trackers are edited. Nothing magnetifier sends is
+  affected (its magnets carry no trackers, and it never edits them), and a
+  restart of Transmission, which reloads the torrents, ends it. It looked
+  at first like a daemon that never connects to the peers it is given.

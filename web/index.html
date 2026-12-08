@@ -79,7 +79,7 @@
 </header>
 <main>
   <div id="rules-error" class="error hidden"></div>
-  <div id="dry-notice" class="notice hidden">Dry run: matches are logged, nothing is sent to Transmission.</div>
+  <div id="dry-notice" class="notice hidden">Dry run: matches are logged, nothing is sent to Transmission. To download, stop magnetifier and start <code>run</code> again without <code>--dry-run</code>.</div>
   <div id="last-error" class="error hidden"></div>
 
   <section id="tab-overview">
@@ -249,7 +249,8 @@ async function loadStatus() {
   if (s.pending_metadata) pills.push(['waiting for metadata: ' + s.pending_metadata, 'warn']);
   if (s.post_pending) pills.push(['moving files: ' + s.post_pending, 'warn']);
   pills.push(['finished: ' + (c.finished || 0), '']);
-  pills.push([t.ok ? 'Transmission ' + (t.version || 'ok') : 'Transmission: ' + (t.error || 'down'), t.ok ? 'ok' : 'bad']);
+  const own = t.own ? ' (own)' : '', odd = t.ok && t.own && t.version && !String(t.version).startsWith(t.pinned);
+  pills.push([t.ok ? 'Transmission ' + (t.version || 'ok') + own + (odd ? ', not the pinned ' + t.pinned : '') : 'Transmission' + own + ': ' + (t.error || 'down'), t.ok ? (odd ? 'warn' : 'ok') : 'bad']);
   pills.push(['rules: ' + s.rules.enabled + '/' + s.rules.total, s.rules.error ? 'bad' : '']);
   pills.push([s.blacklist.enabled ? 'blacklist: ' + s.blacklist.terms + ' terms' : 'blacklist off', s.blacklist.enabled ? '' : 'warn']);
   $('#pills').innerHTML = pills.map(([txt, cls]) => `<span class="pill ${cls}">${esc(txt)}</span>`).join('');
@@ -529,10 +530,12 @@ const SCHEMA = [
     ['pass_env', 'list', 'Environment variables a hook may see', 'One per line (a model\'s key, say); hooks get a minimal environment otherwise'],
   ]],
   ['transmission', 'Transmission', [
-    ['url', 'text', 'RPC address', 'http://127.0.0.1:9091/transmission/rpc'],
+    ['own', 'bool', 'magnetifier\'s own Transmission', 'On: run starts and stops a Transmission of its own (one release, pinned; put in place by: python magnetifier.py transmission install), with its own settings and ports. A Transmission of yours is left alone. Off: the one at the address below. A restart applies it.'],
+    ['url', 'text', 'RPC address', 'Own: on this machine, such as http://127.0.0.1:9092/transmission/rpc (out of the way of a Transmission on 9091). Otherwise yours, such as http://127.0.0.1:9091/transmission/rpc. A restart applies it.'],
+    ['peer_port', 'int', 'Peer port (own)', 'TCP and UDP. Forwarding it on the router lets peers reach you; downloading works without. A restart applies it.'],
     ['user', 'text', 'User', ''], ['password', 'text', 'Password', ''],
-    ['staging_dir', 'text', 'Staging folder (as Transmission sees it)', 'Where downloads land before they are moved; empty = Transmission\'s own download folder'],
-    ['staging_dir_local', 'text', 'The same folder as magnetifier sees it', 'Only when Transmission runs elsewhere (a container); empty = same path'],
+    ['staging_dir', 'text', 'Staging folder (as Transmission sees it)', 'Where downloads land before they are moved; empty = Transmission\'s own download folder (own: transmission/downloads)'],
+    ['staging_dir_local', 'text', 'The same folder as magnetifier sees it', 'Only when Transmission runs elsewhere (a container); empty = same path. Empty with own.'],
   ]],
   ['crawler', 'Crawler: our own DHT crawler', [
     ['enabled', 'bool', 'Run the crawler', 'A restart of magnetifier is needed to switch it on or off'],
@@ -565,7 +568,7 @@ const SCHEMA = [
 let settingsData = null;
 function renderSettings() {
   const s = settingsData;
-  $('#settings').innerHTML = SCHEMA.map(([sec, title, fields], idx) => `<details class="section" data-section="${sec}"${idx === 0 ? ' open' : ''}><summary>${esc(title)}${sec === 'crawler' ? `<span>${s._crawler_running ? 'running' : 'not running'}</span>` : sec === 'downloads' ? `<span>${s.downloads.destination ? '→ ' + esc(s.downloads.destination) : 'no destination set'}</span>` : sec === 'blacklist' ? `<span>${s.blacklist.words.length + s.blacklist.substrings.length + s.blacklist.regex.length} terms</span>` : sec === 'hooks' ? `<span>${['before_download', 'after_download', 'after_move'].filter(k => s.hooks[k].length).map(k => k.replace('_', ' ')).join(', ') || 'none set'}${s.hooks.dry_run ? ' (dry run)' : ''}</span>` : ''}</summary><div class="body">
+  $('#settings').innerHTML = SCHEMA.map(([sec, title, fields], idx) => `<details class="section" data-section="${sec}"${idx === 0 ? ' open' : ''}><summary>${esc(title)}${sec === 'crawler' ? `<span>${s._crawler_running ? 'running' : 'not running'}</span>` : sec === 'downloads' ? `<span>${s.downloads.destination ? '→ ' + esc(s.downloads.destination) : 'no destination set'}</span>` : sec === 'blacklist' ? `<span>${s.blacklist.words.length + s.blacklist.substrings.length + s.blacklist.regex.length} terms</span>` : sec === 'hooks' ? `<span>${['before_download', 'after_download', 'after_move'].filter(k => s.hooks[k].length).map(k => k.replace('_', ' ')).join(', ') || 'none set'}${s.hooks.dry_run ? ' (dry run)' : ''}</span>` : sec === 'transmission' ? `<span>${s.transmission.own ? 'magnetifier\'s own' : esc(s.transmission.url)}</span>` : ''}</summary><div class="body">
     <div class="grid">${fields.map(([k, type, label, help, choices]) => {
       const v = s[sec][k]; const id = `s-${sec}-${k}`;
       let input;

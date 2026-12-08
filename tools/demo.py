@@ -41,6 +41,7 @@ def main() -> int:
     db = tmp / "demo.sqlite3"
     cfg = config.load_config(ROOT / "rules.example.toml")   # not the user's rules.toml
     cfg.path = tmp / "demo-rules.toml"
+    cfg.transmission["own"] = False          # the fake, started below, stands in for a Transmission of yours
     cfg.transmission["url"] = f"http://127.0.0.1:{TR_PORT}/transmission/rpc"
     cfg.downloads.update({"destination": str(dest), "poll_interval": 1,
                           "routes": [{"types": ["iso"], "dir": str(dest / "iso")}, {"types": ["zip"], "dir": str(dest / "archives")}]})

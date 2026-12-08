@@ -33,22 +33,24 @@ Hooks already let your own programs judge a find before and after the
 download, and one that ships asks a model of yours whether a find is what
 a rule is looking for. On top of the hooks, an agent of your own, running
 on your local models (Ollama and the like) or a key you supply, can watch
-the finds or decide about them to whatever degree you allow. And one day
-a downloader of its own, so that not even Transmission is needed. The
+the finds or decide about them to whatever degree you allow. Transmission
+stays the downloader, as magnetifier's own copy of one pinned release. The
 order and the reasoning are in `DESIGN.md`; the next steps, with their
 designs and traps, in `PLAN.md`; the rules for working on it are in
 `AGENTS.md`. Contributions are wanted, and `AGENTS.md` says how.
 
-State of the project (version 0.4.1): working, tested with 224 unit tests
+State of the project (version 0.5.0): working, tested with 259 unit tests
 and an end-to-end run against a fake Transmission (in which a real hook
 process turns one download down), both run on Linux and Windows for every
 push, the page in a browser, real crawls of the DHT (a night of crawling
 on a home line fetched about ten thousand torrents with their file lists;
-a quarter were blocked by the shipped blacklist), and a first run against
-a real Transmission (4.1.4 on Windows: two official torrents went from the
-rules through Transmission into their destination folders). It has not
-yet run on a Linux box against a real Transmission; that is next. Python
-3.11 or newer, standard library only. MIT license.
+a quarter were blocked by the shipped blacklist), and real runs against
+Transmission 4.1.4 on Windows: in 0.2.2 a Transmission of the user's, in
+0.5.0 magnetifier's own, which `run` starts and stops (both times two
+official torrents went from the rules through Transmission into their
+destination folders). It has not yet run on a Linux box against a real
+Transmission; that is next. Python 3.11 or newer, standard library only.
+GPL-3.0-or-later (0.4.1 and earlier: MIT).
 
 ## Layout
 
@@ -59,6 +61,7 @@ matching.py             keywords, blacklist, file filters, rule evaluation
 config.py               rules.toml: settings sections, the shipped blacklist, rule defaults
 store.py                SQLite: every torrent seen, its decision, the tried flag, your labels, the rule versions
 transmission.py         Transmission RPC (urllib, no dependency)
+own_transmission.py     magnetifier's own Transmission: the pinned release, its install, start and stop
 post.py                 after a download: move by type, extract once, clean up
 hookrun.py              hooks: your own programs, run with JSON on stdin; the exit code is the verdict
 probe.py                what fetching only the small files of a torrent costs, piece by piece
@@ -69,12 +72,13 @@ hooks/ask-model.py      a hook that asks a model of yours; its settings: hooks/a
 install.sh, install.ps1 the installers for Linux and Windows (see "Setting it up")
 rules.example.toml      the example settings and rules; copied to rules.toml on the first run (rules.toml is yours and not in Git)
 fixtures/sample.jsonl   eleven made-up torrents (fake hashes) for the tests and the fakes
-tests/                  unit tests:  python -m unittest discover -s tests   (224 tests, ~30 s)
-tools/fake_transmission.py  a stand-in for Transmission's RPC that "downloads" to a folder
+tests/                  unit tests:  python -m unittest discover -s tests   (259 tests, about a minute)
+tools/fake_transmission.py  a stand-in for Transmission's RPC that "downloads" to a folder (and for its daemon)
+tools/own_check.py      run with the real pinned daemon in a scratch folder: started, checked, stopped (nothing downloaded)
 tools/fake_firehose.py  publishes a JSON-lines file over ZeroMQ, like magnetico would
 tools/e2e.py            fake feed -> magnetifier -> fake Transmission -> files on disk, checks everything
 tools/demo.py           the page with moving fake data:  python tools/demo.py --port 5190
-.github/workflows/ci.yml  the unit tests, the e2e and both installers on Linux and Windows, for every push
+.github/workflows/ci.yml  the unit tests, the e2e, both installers and the pinned Transmission (built, started, stopped) on Linux and Windows, for every push
 requirements.txt        pyzmq, only needed for a zmq:// outside feed and the fake firehose (so for the e2e)
 DESIGN.md               the decisions, what is planned, what will bite
 PLAN.md                 the next steps in order, each with its design, acceptance test and traps
@@ -142,44 +146,46 @@ AGENTS.md               the goal, what must hold, how to check work, how to cont
 
 Two installers do the same job on both systems: a venv, your `rules.toml`
 (copied from the example), a check of what the machine has, and the
-commands to run next. Both are safe to run again.
+commands to run next. With `--transmission` (`-Transmission` on Windows)
+they also put magnetifier's own Transmission in place and point
+`rules.toml` at it. Both are safe to run again.
 
-Linux (Python 3.11+, `git`; Transmission and the archive tools from your
-package manager):
+Linux (Python 3.11+, `git`; the build tools for Transmission and the
+archive tools from your package manager):
 
 ```
-sudo apt install transmission-daemon p7zip-full unrar     # Debian/Ubuntu
+sudo apt install build-essential cmake pkg-config libcurl4-openssl-dev libssl-dev p7zip-full unrar   # Debian/Ubuntu
 git clone https://github.com/booyaga/magnetifier.git && cd magnetifier
-./install.sh                   # add --service for a systemd unit that starts it at boot
+./install.sh --transmission    # add --service for a systemd unit that starts it at boot
+.venv/bin/python magnetifier.py run
 ```
 
-Windows (Python 3.11+ from python.org with the `py` launcher; the official
-Transmission build from transmissionbt.com):
+Windows (Python 3.11+ from python.org with the `py` launcher):
 
 ```
 git clone https://github.com/booyaga/magnetifier.git ; cd magnetifier
 powershell -ExecutionPolicy Bypass -File install.ps1 -Transmission
-transmission\start-transmission.cmd
 .venv\Scripts\python.exe magnetifier.py run
 ```
 
-`-Transmission` sets up the installed Transmission for magnetifier without
-touching its normal settings: its own configuration folder under
-`transmission\` with RPC on 127.0.0.1:9091 and downloads under
-`transmission\downloads`, a starter that runs it minimized with that
-configuration, and `staging_dir` in `rules.toml` pointed at that download
-folder. (The Windows build ships only the GUI client, which has the same
-RPC server built in.)
+`--transmission` runs `python magnetifier.py transmission install`, which
+fetches the pinned Transmission release (4.1.4) from Transmission's GitHub
+releases, checks its size and SHA-256 against the ones in
+`own_transmission.py`, and puts the daemon into `transmission/4.1.4/`: on
+Linux built from the official source (the daemon alone, a few minutes), on
+Windows unpacked from the official MSI (nothing is installed in Windows;
+the GUI is left out). Then it sets `own = true` under `[transmission]` in
+`rules.toml` and moves the url to `http://127.0.0.1:9092/transmission/rpc`
+when it was the usual 9091, so that it does not meet a Transmission of
+yours. On Windows `-PeerPort` sets its peer port (51424 by default), and
+`transmission\start-transmission.cmd`, the starter of 0.2.2 to 0.4.1, is
+removed. A Transmission you already have is left alone ("Transmission").
 
 By hand, the same steps are:
 
-1. Transmission with RPC on (`transmission-daemon`, usually
-   `http://127.0.0.1:9091/transmission/rpc`). Put user/password in
-   `rules.toml` or the Settings tab if it has them. Note its download
-   folder: that is magnetifier's staging folder, and the moves go from
-   there to `destination`. If Transmission runs in a container, set
-   `staging_dir` (as Transmission sees it) and `staging_dir_local` (as
-   magnetifier sees it). `labels` on `torrent-add` need Transmission 4.
+1. Transmission: `python magnetifier.py transmission install` and
+   `own = true` with a url on this machine, as above. Or a Transmission
+   of yours with `own = false` ("A Transmission of your own").
 2. Tools for archives: `apt install p7zip-full unrar` (zip and tar work
    without them; rar needs unrar or 7z; 7z needs 7z). The Settings tab says
    which it found.
@@ -202,42 +208,113 @@ By hand, the same steps are:
    `ExecStart` = `.venv/bin/python magnetifier.py run`, `Restart=always`.
 
 On Windows, the first `run` may bring up a Windows Firewall prompt for
-Python because the crawler opens a UDP socket, and one for Transmission.
+Python because the crawler opens a UDP socket, and one for
+transmission-daemon ("Transmission"). The crawler and the downloads work
+whichever way they are answered.
 
 ### Transmission
 
-Three settings in Transmission's `settings.json` matter. The first two
-were found on the first real run (Transmission 4.1.4 on Windows; the Linux
-daemon runs the same code):
+With `own = true`, what the installers and `rules.example.toml` set up,
+`run` starts magnetifier's own Transmission and stops it again; nothing
+else needs to run. It is one pinned release (4.1.4), so the downloader
+magnetifier talks to is the one it was tested with. Its files are next to
+`rules.toml`:
+
+```
+transmission/4.1.4/       the program; SOURCE.txt says where it came from and under which license
+transmission/config/      its settings and state (settings.json, dht.bootstrap, the torrents it has, the DHT's state)
+transmission/downloads/   where it downloads (magnetifier's staging folder), unless staging_dir says otherwise
+transmission/daemon.log   what it printed (moved to daemon.log.1 at 10 MB)
+```
+
+At every start `run` writes into `settings.json` what magnetifier depends
+on, and leaves your other keys alone: RPC on the url's address and port
+(only this machine may connect), the download folder, a fixed peer port,
+`"bind-address-ipv6": "::"` and Transmission's own queues off (the reasons
+are under "A Transmission of your own"). A new settings file starts with
+the DHT, peer exchange and uTP on, local peer discovery and port
+forwarding (UPnP, NAT-PMP) off, and no seeding limits; change those in
+`transmission/config/settings.json` while `run` is stopped (Transmission
+rewrites the file when it quits). Next to it `run` writes `dht.bootstrap`,
+the crawler's bootstrap nodes (`[crawler] bootstrap`) in Transmission's
+format. On its own, Transmission starts its DHT from a single host: in two
+tries from an empty state on the test line, its first peer through the
+DHT came after 141 seconds, and the other time not within five minutes.
+With the file it came after 30 and 90 seconds, and fifty peers half a
+minute after that. Once its DHT is
+going, Transmission keeps the nodes it knows in `dht.dat` when it quits
+and starts from those the next time. `run` does not start when another
+Transmission answers on the url, or when the RPC or peer port is taken,
+and says which. While `run` runs, Transmission's own web interface is at
+`http://127.0.0.1:9092/transmission/web/` (the url's port). `check` and
+`python magnetifier.py transmission status` show the program, its version,
+the folders and whether it runs; both warn when the program is not the
+pinned version, and `transmission install --force` puts it back.
+
+When `run` ends, its Transmission ends with it. Ctrl+C (Ctrl+Break on
+Windows; on Linux SIGTERM, or SIGHUP when the terminal closes) asks it to
+quit, and it is killed if it has not after 30 seconds. On Windows it also
+ends when `run`'s process is ended outright, by closing its console
+window, say. A Transmission of ours that outlived a killed `run` is
+replaced by the next one. If it quits by itself, `run` stops as well, with
+exit code 3, so that a service manager starts both again. `replay`,
+`inject`, `rerun` and `apply` with `--push`, and `reset --apply`, cannot
+reach it while `run` is not running: they leave their matches as
+`waiting`, and `run` sends them within seconds.
+
+Windows asks once, at the first `run`, whether transmission-daemon may
+accept connections. Allowing it lets peers connect to you: those on your
+own network, and those from the internet where the router forwards the
+peer port to this computer (with port forwarding off, Transmission does
+not ask the router itself). Downloading works either way, since
+Transmission also connects out to the peers it finds.
+
+Transmission 4.1.4 has a fault of its own, found while testing 0.5.0 (in
+`resetTorrent`, in its `announcer.cc`): once a torrent's tracker list
+changes while it runs, it drops the peers those trackers send. That
+happens to a magnet when its metadata arrives, and to a torrent whose
+trackers are edited in Transmission's web interface. Such a torrent still
+finds peers through the DHT and peer exchange, and the next `run` starts
+Transmission afresh, which reads the trackers again. What magnetifier
+sends is not affected: its magnets carry no trackers, and it never changes
+a torrent's trackers.
+
+#### A Transmission of your own (own = false)
+
+With `own = false` magnetifier talks to the Transmission at `url` (usually
+`http://127.0.0.1:9091/transmission/rpc`) and leaves starting and stopping
+it to you. Put user and password in `rules.toml` or the Settings tab if it
+has them. Its download folder is magnetifier's staging folder, and the
+moves go from there to `destination`. If Transmission runs in a container,
+set `staging_dir` (as Transmission sees it) and `staging_dir_local` (as
+magnetifier sees it). `labels` on `torrent-add` need Transmission 4.
+
+Three settings in its `settings.json` matter; magnetifier's own
+Transmission gets all three from `run`. Change them while Transmission is
+stopped: it rewrites the file when it quits. The first two were found on
+the first real run (Transmission 4.1.4 on Windows; the Linux daemon runs
+the same code):
 
 - Keep `peer-port` fixed. With `peer-port-random-on-start`, the GUI client
   ended up with its DHT/uTP socket on another port than the peer port and
-  found no peers through the DHT at all. `install.ps1` writes a fixed port
-  (51424; `-PeerPort` changes it). The daemon's default is fixed already.
+  found no peers through the DHT at all. The daemon's default is fixed
+  already.
 - Write `"bind-address-ipv6": "::"` out. Left unset, Transmission 4.1 binds
   its web requests (tracker announces, web seeds) to the computer's global
   IPv6 address. Where the router advertises IPv6 that does not reach the
   internet (Windows then shows "IPv6: no network access"), every tracker
   with an AAAA record and every web seed stalls, while peers over IPv4
   still work. With `::` the request is free to fall back to IPv4.
-  `install.ps1` writes it; for the daemon add it by hand.
 - Turn Transmission's own queues off: `"download-queue-enabled": false`
   and `"seed-queue-enabled": false`. magnetifier is the queue
   (`max_active`). With Transmission's queue on, downloads past five (its
   default) wait there with the status "queued": magnetifier does not
   count that as a stall and logs `transmission-queue` once per torrent,
-  but they start only when Transmission lets them. `install.ps1` writes
-  both into a new configuration (since 0.4.1). For an older configuration
-  and for the daemon, add them by hand while Transmission is stopped: it
-  rewrites the file when it exits.
+  but they start only when Transmission lets them.
 
 Transmission numbers its torrents per session, so after a restart the same
 torrent can carry another number; magnetifier follows them by infohash and
-logs `renumbered` when that happens. magnetifier's own Transmission on
-Windows is a second instance with its own configuration folder and port; a
-Transmission you already use is left alone. Windows asks once whether
-Transmission may accept connections: allowing it lets peers reach you;
-downloading works either way.
+logs `renumbered` when that happens.
 
 ### Updating
 
@@ -251,6 +328,19 @@ downloading works either way.
    file sizes of everything stored, once); a new setting has its default
    until you change it. `python magnetifier.py --version` says which
    version you have; `check` shows the settings.
+
+From 0.4.x to 0.5.0, which brings magnetifier's own Transmission: after
+the pull, run the installer again with `--transmission` (`-Transmission`),
+or `python magnetifier.py transmission install` and `own = true` by hand.
+Without that, `run` keeps using your Transmission as before (a
+`rules.toml` without `own` means `own = false`). On Windows the
+configuration folder that `start-transmission.cmd` used,
+`transmission\config`, becomes the own Transmission's, settings and
+torrents included, so downloads under way go on; stop the GUI that used it
+before the first `run`. `transmission/` is not in Git either. When a later
+pull pins another release, `run` stops and names the command
+(`transmission install`) that puts it next to the old one, whose folder
+can then be deleted.
 
 To go back, check out the older version (`git log` lists them) and copy
 the backup back in ("The store"): an older version does not know what a
@@ -311,7 +401,9 @@ good rules stay in force.
 
 | command | what it does |
 | --- | --- |
-| `check` | parses `rules.toml`, prints the settings and the rules, counts the blacklist, tries `session-get` on Transmission, says which archive tools exist |
+| `check` | parses `rules.toml`, prints the settings and the rules, counts the blacklist, says which archive tools exist; with `own = true` shows magnetifier's own Transmission (program, version, folders, whether it runs), otherwise tries `session-get` on yours |
+| `transmission install [--force] [--jobs N]` | puts the pinned Transmission in place ("Setting it up"); the one command that fetches anything. `--force` installs it again; `--jobs` sets the compile jobs on Linux |
+| `transmission status` | one JSON line: the pinned version, the program and its version, the folders, whether it runs; exits 1 when the pinned version is not in place |
 | `run [--dry-run] [--no-crawler] [--source …] [--log-all] [--web HOST:PORT] [--no-web] [--exit-after S]` | the loop: crawl, store, match, push, watch, post-process, serve the page. `--source` adds an outside feed: `zmq://host:port` (magnetico), `jsonl:FILE` (`--follow` to tail), `sqlite:FILE` |
 | `replay FILE [--push]` | runs the rules over a JSON-lines capture; dry unless `--push` |
 | `inject <magnet \| infohash \| file.torrent \| JSON line> [--push] [--rule NAME]` | feeds one torrent through the rules and says why each rule did or did not match; `--push` sends it |
@@ -333,7 +425,8 @@ store). Every event is one JSON line on stdout (and in `log` if set):
 `selected`, `dup`, `rejected`, `metadata-timeout`, `gone`, `renumbered`, `done`,
 `stalled`, `transmission-queue`, `woken`, `post-start`, `post`, `post-done`,
 `refetch`, `hook`, `labelled`, `pruned`, `rules-saved`, `rules-reloaded`,
-`settings-saved`, `history-applied`, `tried-reset`, `error`; `seen` for
+`settings-saved`, `history-applied`, `tried-reset`, `transmission-start`,
+`transmission-stop`, `transmission-exit`, `error`; `seen` for
 every torrent with `--log-all`. A status line goes to stderr every minute.
 The `log` file rotates at 50 MB and keeps three old ones (`.1` is the
 newest), each line whole in one file. Under systemd, journald keeps
@@ -362,9 +455,13 @@ of `config.py`.
   0, the default, keeps everything).
 - `[crawler]`: `enabled`, `port`, `max_rps`, `fetch_concurrency`,
   `fetch_timeout`, `fetch_peers`, `fetch_attempts`, `fetch_retry_hours`,
-  `max_fetch_queue`, `bootstrap`, `source` (an outside feed).
-- `[transmission]`: `url`, `user`, `password`, `staging_dir`,
-  `staging_dir_local`.
+  `max_fetch_queue`, `bootstrap` (the DHT nodes to start from, for the
+  crawler and for magnetifier's own Transmission), `source` (an outside
+  feed).
+- `[transmission]`: `own` (magnetifier's own Transmission, which `run`
+  starts and stops; false = one of yours at `url`), `url`, `user`,
+  `password`, `staging_dir`, `staging_dir_local`, `peer_port` (the own
+  one's port for peers, TCP and UDP; 51424).
 - `[downloads]`: `poll_interval`, `metadata_timeout`, `stall_hours`,
   `wake` (how often a torrent that failed for want of peers is taken again
   when the DHT shows it again; 2, 0 = never), `max_active`, `when_done`
@@ -512,7 +609,7 @@ no hooks.
 What a hook gets (fields are only ever added, never renamed):
 
 ```json
-{"hook": "before_download", "magnetifier": {"version": "0.4.1"},
+{"hook": "before_download", "magnetifier": {"version": "0.5.0"},
  "torrent": {"infohash": "…", "name": "…", "size": 1234, "files_known": true,
              "files": [{"index": 0, "path": "…", "size": 1234, "type": "iso", "wanted": true}]},
  "rule": {"name": "linux-iso", "label": "", "action": "download"},
@@ -665,7 +762,10 @@ python magnetifier.py inject ubuntu-24.04.1-desktop-amd64.iso.torrent
 python magnetifier.py inject ubuntu-24.04.1-desktop-amd64.iso.torrent --push
 ```
 
-or paste its magnet into the page's "Try a magnet" box. For the DHT path,
+or paste its magnet into the page's "Try a magnet" box. With magnetifier's
+own Transmission, `--push` leaves the match `waiting` until `run` runs;
+with `run` already running (in another window), it is sent within
+seconds. For the DHT path,
 let `run --dry-run` go for a while and watch the feed and the Matches tab.
 To see what a hook would say about the same torrent before anything is
 sent:
@@ -676,7 +776,7 @@ python magnetifier.py hook before_download ubuntu-24.04.1-desktop-amd64.iso.torr
 
 ## What was and was not tested
 
-- Unit tests (224, `tests/`): tokenizer and keywords, the blacklist, file
+- Unit tests (259, `tests/`): tokenizer and keywords, the blacklist, file
   filters and rule evaluation; bencode, magnet and `.torrent` parsing;
   `rules.toml` read/write/reload and refusals; the store and its
   migration; post-processing with real files in temporary folders (moves
@@ -708,8 +808,17 @@ python magnetifier.py hook before_download ubuntu-24.04.1-desktop-amd64.iso.torr
   rotation (every line whole in one file, the old files kept, a file
   another program holds open); `backup` (a consistent copy while another
   connection holds an unfinished write, the check, the oldest copies
-  removed and nothing else); and the crawler's message handling with a
-  fake BEP 9 peer.
+  removed and nothing else); magnetifier's own Transmission with a
+  stand-in daemon (its settings written with yours kept, the DHT's
+  bootstrap file from the crawler's list, start and stop,
+  a foreign Transmission or a taken port refused, a leftover of ours
+  replaced, one that will not quit killed, one that dies stopping `run`
+  with exit code 3, a signal ending `run` and its daemon in order, on
+  Windows the daemon ending with a killed `run`, pushes from the command
+  line handed to `run`) and its install (size and hash checked, a failed
+  install leaving the old program, a source archive that would write
+  outside its folder refused); relative folders in `rules.toml` taken from
+  its folder; and the crawler's message handling with a fake BEP 9 peer.
 - `tools/e2e.py` passes: eleven fixture torrents through the fake feed and
   the shipped rules into the fake Transmission, which writes the files;
   magnetifier moves ISOs and the zip to their routes, extracts the zip,
@@ -723,7 +832,9 @@ python magnetifier.py hook before_download ubuntu-24.04.1-desktop-amd64.iso.torr
   `rejected`, and its file never reaches the destination.
 - Both run on GitHub Actions for every push: Ubuntu and Windows, Python
   3.11 and 3.13, followed by `install.sh` on Ubuntu and `install.ps1` under
-  Windows PowerShell 5.1.
+  Windows PowerShell 5.1. Since 0.5.0 a further job installs the pinned
+  Transmission on both (built from source on Ubuntu, from the MSI on
+  Windows) and runs `tools/own_check.py` with it.
 - `probe-plan` on two real torrents from archive.org (the Doom shareware
   sets): 64 KB of small files there cost 1 MB of download.
 - The page was viewed in a browser on `tools/demo.py` data: all five
@@ -740,8 +851,9 @@ python magnetifier.py hook before_download ubuntu-24.04.1-desktop-amd64.iso.torr
   an overnight one of 8.4 hours with "ask me first" rules (about 19
   torrents a minute fetched with their file lists, a quarter blocked by
   the shipped blacklist, the matches waiting in the queue as they should).
-- A real Transmission (4.1.4, the Windows GUI with its RPC server, set up
-  by `install.ps1 -Transmission`): the Debian 13 netinst and the Doom
+- In 0.2.2, a Transmission of the user's (4.1.4, the Windows GUI with its
+  RPC server, set up by the `install.ps1 -Transmission` of then): the
+  Debian 13 netinst and the Doom
   shareware torrents, injected with `--push`, went through the rules into
   Transmission, downloaded (Debian from its web seed at 15 MB/s, Doom from
   one peer), were moved to their destination folders (the ISO by its `iso`
@@ -750,9 +862,31 @@ python magnetifier.py hook before_download ubuntu-24.04.1-desktop-amd64.iso.torr
   were removed from Transmission with their data, and the staging folder
   was empty afterwards. Before the two settings under "Transmission" were
   found, the same run sat at 0 bytes for half an hour.
-- Not tested: a real run on Linux (CI runs the tests, the e2e and
-  `install.sh` on Ubuntu, but no real Transmission, p7zip, unrar or
-  systemd), `ask-model.py` against a real model (only against the fake
+- In 0.5.0, magnetifier's own Transmission (the pinned 4.1.4 daemon on
+  Windows, on a home line whose router forwards no port to it): the same
+  two torrents, injected while `run` ran, went through the rules into it
+  and were done within a minute, both from their web seeds (Debian at
+  15 MB/s; its tracker did not answer from that line, to any program).
+  The ISO arrived with Debian's SHA-256, the Doom zip with archive.org's
+  MD5 and was extracted, archive.org's pictures and metadata were left
+  out, Transmission and the staging folder were empty afterwards, and
+  Ctrl+Break ended `run` with exit code 0 and the daemon with it, its
+  ports free again. The first attempt found that relative folders in
+  `rules.toml` were taken from the working directory rather than from its
+  folder (fixed before the second). From peers rather than web seeds:
+  handed 46 peers that had answered a handshake (through a tracker on
+  127.0.0.1), the daemon was connected to 42 of them after ten seconds and
+  downloaded from 48 peers at the 1 MB/s the test allowed, the DHT and
+  peer exchange adding more. With no tracker and no web seed, from an
+  empty state, the DHT alone brought the first peer after 141 seconds in
+  one try and none within five minutes in another; with `dht.bootstrap`,
+  which `run` has written since, after 30 and 90 seconds. The same tests
+  found the fault in Transmission 4.1.4 described under "Transmission".
+- Not tested: a real run on Linux (CI runs the tests, the e2e,
+  `install.sh` and the own Transmission's build and start on Ubuntu, but
+  no download, p7zip, unrar or systemd), a real daemon ending with a
+  `run` that was killed or whose console was closed (only the stand-in
+  daemon), `ask-model.py` against a real model (only against the fake
   server), hooks under a real Transmission (only the fake), a `zmq://` or
   `sqlite:` feed against a real magnetico, the refetch of a dropped info
   dict against the real DHT, a Transmission restart under a real run
@@ -769,4 +903,20 @@ archives as containers, rules as scripts, and an agent beyond the model
 hook (all in `PLAN.md`, in that order); notifications, re-uploads
 recognised by content rather than file sizes, peer-count rules, a
 qBittorrent adapter, BitTorrent v2 torrents (the crawler fetches v1 info
-dicts). There is no login for the page, and none is planned ("The page").
+dicts), magnetifier's own Transmission on macOS and the BSDs (`own =
+false` with a Transmission of yours works there). There is no login for
+the page, and none is planned ("The page").
+
+## License
+
+magnetifier is free software under the GNU General Public License,
+version 3 or (at your option) any later version: `LICENSE`. Copyright (C)
+2026 booyaga. Versions up to 0.4.1 were released under the MIT license,
+and those releases stay under it.
+
+Transmission is not part of this repository. `transmission install` fetches
+the official release from Transmission's own GitHub releases, and the
+folder it makes holds `SOURCE.txt`, which says where the files came from
+and under which terms: Transmission is under the GNU GPL, version 2 or 3
+(or a later one endorsed by its authors), with permission to link
+OpenSSL; its source is on the same release page.

@@ -28,6 +28,13 @@ done (Transmission's queue, the `backup` command, the log's rotation), and
 the README says how to update an installed copy ("Updating"). The rest of
 section 1 is still open.
 
+Updated on 8 December 2026 at 0.5.0: magnetifier runs a Transmission of
+its own, pinned to 4.1.4, which `run` starts and stops (section 1a, done);
+the license went from MIT to GPL-3.0-or-later; the downloader of our own
+is dropped from section 10, since a pinned Transmission gives the control
+it was meant to give. Its first real run found relative folders in
+`rules.toml` taken from the folder `run` was started in; fixed.
+
 ## How to use this plan
 
 - One step per branch and pull request, in the order below unless a reason
@@ -112,6 +119,8 @@ section 1 is still open.
   by default). If `max_active` exceeds it, the rest sit in status 3. Until
   0.4.1 the stall timer killed them there; now it waits, and `install.ps1`
   turns both queues off in a new configuration: magnetifier is the queue.
+  magnetifier's own Transmission (0.5.0) gets both turned off at every
+  start.
 - `files-unwanted` after a magnet's metadata arrives leaves a window of a
   second where unwanted pieces download; metainfo adds select before the
   start. Probe-first relies on this selection.
@@ -122,7 +131,8 @@ section 1 is still open.
   `percentDone` 1.0, status 6, `isFinished` with ratio limits. Probe-first
   must check its own phase before trusting that.
 - `labels` need Transmission 4. `session-close` does not quit the Windows
-  GUI client; closing its window does.
+  GUI client; closing its window does. The daemon quits on it, which is
+  how `run` stops its own Transmission.
 - Two settings matter, found the hard way: a fixed peer port and
   `bind-address-ipv6` written out as `::` (README, "Transmission").
 - The RPC protocol: 4.1 added a JSON-RPC 2.0 API (snake_case names) and
@@ -190,6 +200,89 @@ Each is an hour or two and fixes something the first real run showed.
    `--renumber` option in `tools/fake_transmission.py`), so the hash
    following is exercised end to end.
 
+## 1a. magnetifier's own Transmission: done in 0.5.0
+
+Decided and built on 8 December 2026. Until 0.4.1 magnetifier talked to
+whatever Transmission the user had: any version, the user's settings, its
+own queue, on Linux another user's files. Each difference was a trap
+(sections 0 and 2), and a test run showed how hard it is to tell a dry run
+from a setup that does not work. Since 0.5.0 magnetifier runs a
+Transmission of its own: 4.1.4, pinned in `own_transmission.py`, started
+and stopped by `run`, with its own settings, ports and folder, under the
+same user (README, "Transmission"; DESIGN). A Transmission the user
+already has is left alone. It replaced the downloader of our own (section
+10), and magnetifier went from MIT to GPL-3.0-or-later with it, so that a
+patched Transmission could one day ship next to it under the same terms.
+A patch is allowed; none is planned.
+
+The pinned files, also in the code:
+
+- Windows: `transmission-4.1.4-x64.msi` (23,457,792 bytes, sha256
+  `cf51e5772f39a3ead3c8f763b689399b9b4b8b016a4c0ca68ab5d6c634be2e1c`),
+  unpacked with `msiexec /a`: nothing installed, no administrator. Kept:
+  the daemon, `transmission-remote`, the four DLLs the daemon needs and the
+  web interface (`public_html`).
+- Linux: `transmission-4.1.4.tar.xz` (11,901,656 bytes, sha256
+  `86e7aa020cdf64826447034bc85f4d3b7c848d8c0891d9dc9b9fddfb2c805d22`),
+  built with CMake as the daemon alone. Debian and Ubuntu need
+  `build-essential cmake pkg-config libcurl4-openssl-dev libssl-dev`.
+- Other systems (macOS, the BSDs): `own = false` and a Transmission of
+  your own.
+
+Tested: unit tests against a stand-in daemon (the fake Transmission as a
+real process); `transmission install` and `tools/own_check.py` with the
+real daemon on Windows; a real run on Windows with the Debian 13.8.0
+netinst and a Doom shareware item from archive.org, from `inject --push`
+into the destination folder, both files matching their published hashes,
+and `run` stopped by Ctrl+Break with the daemon closed in order. Both came
+from web seeds; Debian's tracker does not answer from the test line. With
+peers: the daemon, handed 46 peers that had answered a handshake, was
+connected to 42 of them after ten seconds; with no tracker and no web
+seed, from an empty state, its first peer through the DHT came after 141
+seconds without `dht.bootstrap` (and once not within five minutes), and
+after 30 and 90 seconds with it (DESIGN). CI builds and checks it on
+Ubuntu and Windows (`own-transmission`
+job). Not yet: the build on a real Linux box.
+
+Traps, for whoever touches it next:
+
+- The daemon rewrites `settings.json` when it quits. Write it only while
+  the daemon is stopped, which is before `run` starts it.
+- Ctrl+C must reach magnetifier alone, which then stops the daemon in
+  order. Windows: the daemon starts without a console, in its own process
+  group (`CREATE_NO_WINDOW`, `CREATE_NEW_PROCESS_GROUP`) and in a
+  kill-on-close job object, so that a closed console window, which ends
+  `run` without its cleanup, ends the daemon too. Linux: its own session
+  (`start_new_session`); SIGTERM and SIGHUP end `run` like Ctrl+C. Under
+  systemd, `KillMode=mixed`, so that the stop signal goes to magnetifier and
+  systemd's last kill still reaches the daemon.
+- `msiexec` takes its command line as one string, and the paths have
+  spaces: quote them. The MSI holds no license file; `SOURCE.txt` says
+  where the source and the license are.
+- The pin lives in the code (`own_transmission.py`: version, addresses,
+  hashes). A newer Transmission is a release of magnetifier: new hashes, a
+  real run, then `transmission install --force` for the user.
+- A `transmission/config` from 0.2.2's `install.ps1 -Transmission` (the
+  GUI's) carries over: the daemon reads the same settings file and the
+  same torrents. The GUI must not run with it at the same time; the peer
+  port in use tells.
+- Relative folders in `rules.toml` are taken from its folder (fixed in
+  0.5.0; DESIGN), so a test configuration in a scratch folder keeps its
+  files there.
+- Transmission 4.1.4 drops tracker replies for a torrent whose tracker
+  list changed while it runs (DESIGN). A test that hands it peers through
+  a tracker must give that tracker when the torrent is added, or restart
+  the daemon after editing the trackers; otherwise the daemon seems to
+  ignore the peers.
+- Changing `utp-enabled` over RPC while the daemon runs left it without
+  UDP sockets on Windows ("Couldn't create any UDP sockets": no DHT and no
+  uTP until a restart). Change it in `settings.json` while it is stopped.
+- `run` writes `dht.bootstrap` from `[crawler] bootstrap` before every
+  start; Transmission reads it only when it starts.
+
+Still open: the real run on Linux (section 2), with the build on the box,
+and the VPS pack's switch for downloads (outside the repository).
+
 ## 2. The first run on Linux
 
 Expected to work with small changes: the code is standard library and
@@ -197,6 +290,10 @@ path-agnostic, and since 0.3.0 CI runs the unit tests, the e2e and
 `install.sh` on Ubuntu. What is left is a real Transmission, the archive
 tools and systemd. Do it on a throwaway VM or the eventual box with the
 recipe in section 11.
+
+Since 0.5.0 the run uses magnetifier's own Transmission (section 1a),
+built on the box by `transmission install`. That removes the first three
+traps below; they still apply with `own = false` and a packaged daemon.
 
 Traps
 
@@ -211,6 +308,9 @@ Traps
 - `staging_dir` is the daemon's `download-dir`; `incomplete-dir-enabled`
   stays off, and so do `download-queue-enabled` and `seed-queue-enabled`
   (section 0).
+- The build: a compiler, CMake and the development packages of curl and
+  OpenSSL (section 1a). `transmission install` names what is missing
+  before it downloads anything.
 - Tool names: `7z` from the `7zip` package (new) or `p7zip-full` (old),
   `7zz` from upstream, `unrar` (non-free) or `unrar-free`, whose options
   differ (`find_tool` must not take `unrar-free` for `unrar`).
@@ -476,11 +576,10 @@ it because hooks run on their own thread.
 
 - A qBittorrent adapter (its Web API behind the same interface as
   `transmission.py`: add, get by hash, set wanted, start, stop, remove with
-  data). Cheaper than a downloader of our own and most of the way to "one
-  adapter among others".
-- A downloader of our own: outgoing connections only at first, rarest-first
-  pieces, per-file selection, no seeding, resume from disk; the crawler
-  already speaks the wire for metadata. Large; only when someone wants it.
+  data), for people who would rather use theirs. Only when someone asks.
+- Dropped on 8 December 2026: a downloader of our own. magnetifier's own,
+  pinned Transmission (section 1a) gives the control it was meant to give,
+  and Transmission's license allows a patch where one is ever needed.
 - Notifications (an `after_move` hook can already post anywhere),
   peer-count rules (needs an adapter that reports scrape counts),
   BitTorrent v2.
@@ -492,12 +591,14 @@ it because hooks run on their own thread.
 
 ## 11. How to verify: the recipes
 
-Unit tests: `python -m unittest discover -s tests` (224 tests, about 30
-s). End to end: `python tools/e2e.py` (fake feed, fake Transmission that
-writes files; needs pyzmq). Page: `python tools/demo.py`. CI:
+Unit tests: `python -m unittest discover -s tests` (259 tests, about a
+minute). End to end: `python tools/e2e.py` (fake feed, fake Transmission
+that writes files; needs pyzmq). Page: `python tools/demo.py`. CI:
 `.github/workflows/ci.yml` runs the first two and both installers on
-Ubuntu and Windows for every push; look at the run before calling a step
-done.
+Ubuntu and Windows for every push, and since 0.5.0 a job that installs
+the pinned Transmission (built from source on Ubuntu, from the MSI on
+Windows) and runs `tools/own_check.py` with it; look at the run before
+calling a step done.
 
 A hook on one torrent: `python magnetifier.py hook before_download
 <file.torrent> --payload` prints what the hook would get, and without
@@ -506,20 +607,34 @@ the model hook with a real model: Ollama running with a model pulled,
 `hooks/ask-model.example.toml` copied to `hooks/ask-model.toml` with
 `model` and a brief for the rule, then the same command.
 
+magnetifier's own Transmission for a moment: `python magnetifier.py
+transmission install`, then `python tools/own_check.py` (`run` in a
+scratch folder starts the real daemon, checks what it answers and stops
+it; nothing is downloaded).
+
 Real run, with official or freeware torrents only (a Debian or Ubuntu
-netinst, the Doom shareware set on archive.org):
+netinst, the Doom shareware sets on archive.org), after `transmission
+install`:
 
 1. A test configuration apart from your own: copy `rules.example.toml` to a
-   scratch folder; set `db`, the `web` port, `transmission.url`,
-   `staging_dir`, `destination` and the routes to scratch folders; enable
-   two rules that match the test torrents with `ask = false`; crawler off.
-2. `python magnetifier.py -c <scratch>/rules.toml inject <file.torrent>
-   --push` for each torrent.
-3. `python magnetifier.py -c <scratch>/rules.toml run --no-crawler --web
+   scratch folder; set `db`, the `web` port, `transmission.url` and
+   `peer_port` to ports your own setup does not use (9195 and 51427, say),
+   `staging_dir`, `destination` and the routes (relative folders are taken
+   from the scratch folder); keep two rules that match the test torrents
+   with `ask = false` (the example's `linux-iso` and `doom-shareware` do);
+   crawler off. With `own = true` the scratch folder gets a `transmission/`
+   of its own for the daemon's state; the program is the one installed
+   next to `magnetifier.py`.
+2. `python magnetifier.py -c <scratch>/rules.toml run --no-crawler --web
    127.0.0.1:5193 --exit-after 2400`; watch the page and the log.
-4. Done when both are `finished`, the files are in the destination folders,
-   Transmission's list is empty and the staging folder is empty. Delete the
-   downloads afterwards.
+3. `python magnetifier.py -c <scratch>/rules.toml inject <file.torrent>
+   --push` for each torrent: `run` sends it within seconds.
+4. Done when both are `finished`, the files are in the destination folders
+   and match their published hashes (Debian's `SHA256SUMS`, archive.org's
+   md5 in the item's metadata), Transmission's list is empty and the
+   staging folder is empty; after Ctrl+C, `transmission-stop` says
+   `closed`, nothing answers on the url and the peer port is free. Delete
+   the downloads afterwards.
 
 Report what was and was not tested, with the Transmission version and the
 operating system, in README.

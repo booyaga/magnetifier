@@ -30,6 +30,7 @@ from pathlib import Path
 import magnetifier as mg
 from config import SECTIONS
 from matching import is_padding
+from own_transmission import VERSION
 from store import ALL_DECISIONS, IN_TRANSMISSION  # noqa: F401
 from transmission import TransmissionError
 
@@ -113,6 +114,8 @@ class Api:
                        "download_dir": s.get("download-dir")}
             except TransmissionError as ex:
                 out = {"url": url, "ok": False, "version": None, "error": str(ex), "download_dir": None}
+        # own: magnetifier's own Transmission, which run started; pinned: the version it should be
+        out.update(own=bool(e.cfg.transmission.get("own")), pinned=VERSION)
         self._tr_cache = (now, out)
         return out
 
