@@ -4,7 +4,8 @@ archives, remove the torrent from Transmission and delete what it left in
 the staging folder.
 
 Every step is tried once. An archive that will not extract with the one or
-two methods available is left as it is and noted; nothing is retried later.
+two methods available is left as it is and noted (what it partly wrote into
+its own new folder is removed); nothing is retried later.
 Archives are extracted one at a time, the smallest first, each deleted as
 soon as it has extracted. Only paths inside the staging folder are ever
 deleted, apart from archives that have been extracted.
@@ -130,10 +131,9 @@ def extract_archive(path: Path, into: Path, timeout: float) -> tuple[bool, str, 
         tail = r.stdout.decode("utf-8", "replace").strip().splitlines()[-3:]
         last = f"{name}: exit {r.returncode}: {' | '.join(t.strip() for t in tail)}"
     if created:
-        try:
-            into.rmdir()            # only the empty folder this call made; a partial extraction stays
-        except OSError:
-            pass
+        # the folder this call made, with whatever a failed extraction left in it (on a full disk
+        # that is space the next archive needs); the archive itself stays as it is
+        shutil.rmtree(into, ignore_errors=True)
     return False, "", last
 
 

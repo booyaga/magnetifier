@@ -39,7 +39,7 @@ order and the reasoning are in `DESIGN.md`; the next steps, with their
 designs and traps, in `PLAN.md`; the rules for working on it are in
 `AGENTS.md`. Contributions are wanted, and `AGENTS.md` says how.
 
-State of the project (version 0.5.1): working, tested with 261 unit tests
+State of the project (version 0.5.1): working, tested with 262 unit tests
 and an end-to-end run against a fake Transmission (in which a real hook
 process turns one download down), both run on Linux and Windows for every
 push, the page in a browser, real crawls of the DHT (a night of crawling
@@ -557,7 +557,9 @@ Transmission. Name collisions are handled per `on_collision`. Extraction:
 zip and tar with Python's own modules, then 7z as the second method; rar
 with unrar, then 7z; 7z with 7z. Each method is run once, with
 `extract_timeout`; a failure leaves the archive as it is and is reported
-on the page, and the next archive is still tried. A torrent's archives
+on the page (what it had partly written into the folder it made is
+removed: on a full disk that is space the next one needs), and the next
+archive is still tried. A torrent's archives
 are extracted one at a time, the smallest first (a multi-part archive
 counted with all its parts), and with `delete_archives` each is deleted
 as soon as it has extracted, before the next one starts: on a nearly full

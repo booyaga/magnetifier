@@ -114,6 +114,28 @@ class ExtractTests(unittest.TestCase):
         self.assertTrue(err.startswith("zipfile: exit "), err)
         self.assertTrue(bad.exists(), "the archive is left as it is")
 
+    def test_a_failed_extraction_leaves_nothing_half_written(self):
+        z = self.dir / "pics.zip"
+        with zipfile.ZipFile(z, "w") as zf:
+            zf.writestr("a.jpg", "x" * 1000)
+
+        def half_then_full(cmd, **kw):          # writes part of the content, then the disk is full
+            (self.dir / "pics").mkdir(exist_ok=True)
+            (self.dir / "pics" / "a.jpg").write_bytes(b"x" * 100)
+            return subprocess.CompletedProcess(cmd, 2, b"errno=28 : No space left on device")
+
+        with unittest.mock.patch.object(post, "find_tool", lambda *n: None), \
+                unittest.mock.patch.object(post.subprocess, "run", half_then_full):
+            ok, _, err = extract_archive(z, self.dir / "pics", 60)
+            self.assertFalse(ok)
+            self.assertFalse((self.dir / "pics").exists(), "its own folder, half-written file and all, is gone")
+            self.assertTrue(z.is_file(), "the archive is left as it is")
+            mine = self.dir / "pics"                # a folder that was there before is not touched
+            mine.mkdir()
+            (mine / "keep.txt").write_text("mine")
+            self.assertFalse(extract_archive(z, mine, 60)[0])
+        self.assertEqual((mine / "keep.txt").read_text(), "mine")
+
     def test_no_tool(self):
         with unittest.mock.patch.object(post, "find_tool", lambda *n: None):
             ok, _, err = extract_archive(self.dir / "x.rar", self.dir, 1)
