@@ -7,8 +7,10 @@ Every step is tried once. An archive that will not extract with the one or
 two methods available is left as it is and noted (what it partly wrote into
 its own new folder is removed); nothing is retried later.
 Archives are extracted one at a time, the smallest first, each deleted as
-soon as it has extracted. Only paths inside the staging folder are ever
-deleted, apart from archives that have been extracted.
+soon as it has extracted; the archives one of them unpacked are extracted
+too, right after it (two levels; an archive found deeper stays a file).
+Only paths inside the staging folder are ever deleted, apart from archives
+that have been extracted.
 
 Two hooks run here (see hookrun.py): after_download before anything moves
 (no: the torrent is removed with its data), after_move when the files have
@@ -226,14 +228,28 @@ def archive_size(path: Path) -> int:
     return total
 
 
-def _extract_moved(targets: list[Path], eff: dict, res: dict) -> None:
+NESTED_LEVELS = 2      # a torrent's archives, and the archives they unpack; one found deeper stays a file
+
+
+def _files_under(folder: Path) -> set[Path]:
+    """The regular files under a folder (none if it isn't there); links are not followed or listed."""
+    out = set()
+    if folder.is_dir() and not folder.is_symlink():
+        for d, _, fs in os.walk(folder, followlinks=False):
+            out.update(p for p in (Path(d) / f for f in fs) if p.is_file() and not p.is_symlink())
+    return out
+
+
+def _extract_moved(targets: list[Path], eff: dict, res: dict, level: int = 1) -> None:
     """Extracts the archives among `targets` one at a time, the smallest first
     (all its parts counted), and deletes each with its parts as soon as it has
     extracted, so a nearly full disk unpacks as many as it can. One that fails
-    is left as it is; the others are still tried."""
+    is left as it is; the others are still tried. The archives that one
+    unpacked are extracted the same way right after it (level 2), before the
+    next of the torrent's own; an archive inside those is left as a file."""
     firsts = []
     for target in targets:
-        if target.is_file():
+        if target.is_file() and not target.is_symlink():
             kind, first, stem = archive_kind(target.name)
             if kind and first:
                 firsts.append((archive_size(target), str(target), target, stem))
@@ -241,9 +257,10 @@ def _extract_moved(targets: list[Path], eff: dict, res: dict) -> None:
         if not target.is_file():        # deleted with another archive's parts
             continue
         into = target.parent / stem if eff["extract_into_folder"] else target.parent
+        before = _files_under(into) if level < NESTED_LEVELS else set()
         ok, method, err = extract_archive(target, into, eff["extract_timeout"])
         if ok:
-            res["extracted"].append({"archive": str(target), "into": str(into), "method": method})
+            res["extracted"].append({"archive": str(target), "into": str(into), "method": method, "level": level})
             if eff["delete_archives"]:
                 for p in [target, *companion_parts(target)]:
                     try:
@@ -251,6 +268,8 @@ def _extract_moved(targets: list[Path], eff: dict, res: dict) -> None:
                         res["deleted"].append(str(p))
                     except OSError as e:
                         res["errors"].append(f"delete {p.name}: {e}")
+            if level < NESTED_LEVELS:
+                _extract_moved(sorted(_files_under(into) - before), eff, res, level + 1)
         else:
             res["errors"].append(f"extract {target.name}: {err} (left as it is)")
 

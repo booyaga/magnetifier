@@ -1,3 +1,4 @@
+import io
 import os
 import subprocess
 import sys
@@ -217,6 +218,87 @@ class ExtractOrderTests(unittest.TestCase):
             post._extract_moved([self.dir / n for n in ("set.part1.rar", "set.part2.rar", "set.r00", "other.rar")],
                                 self.eff, res)
         self.assertEqual(order, ["other.rar", "set.part1.rar"], "a small first part with large others comes later")
+
+
+class NestedExtractTests(unittest.TestCase):
+    """Archives inside a torrent's archives: extracted too, right after the one
+    that held them (two levels); an archive found deeper stays a file."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+        self.eff = {"extract_into_folder": True, "extract_timeout": 60, "delete_archives": True}
+        self.res = {"extracted": [], "deleted": [], "errors": []}
+
+    @staticmethod
+    def zip_bytes(members: dict[str, bytes]) -> bytes:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as zf:
+            for name, data in members.items():
+                zf.writestr(name, data)
+        return buf.getvalue()
+
+    def extract(self, targets, eff=None):
+        calls = []
+        real = post.extract_archive
+
+        def watching(path, into, timeout):
+            calls.append((path.name, sorted(p.name for p in self.dir.rglob("*.zip"))))
+            return real(path, into, timeout)
+
+        with unittest.mock.patch.object(post, "extract_archive", watching), \
+                unittest.mock.patch.object(post, "find_tool", lambda *n: None):
+            post._extract_moved(targets, eff or self.eff, self.res)
+        return calls
+
+    def test_two_levels_and_not_three(self):
+        deep = self.zip_bytes({"deep.txt": b"three levels down"})
+        inner = self.zip_bytes({"inner.txt": b"two", "deep.zip": deep})
+        outer = self.dir / "outer.zip"
+        outer.write_bytes(self.zip_bytes({"outer.txt": b"one", "inner.zip": inner}))
+        calls = self.extract([outer])
+        self.assertEqual([c[0] for c in calls], ["outer.zip", "inner.zip"])
+        self.assertEqual(self.res["errors"], [])
+        self.assertEqual([(Path(x["archive"]).name, x["level"]) for x in self.res["extracted"]],
+                         [("outer.zip", 1), ("inner.zip", 2)])
+        self.assertEqual((self.dir / "outer" / "outer.txt").read_bytes(), b"one")
+        self.assertEqual((self.dir / "outer" / "inner" / "inner.txt").read_bytes(), b"two")
+        self.assertEqual((self.dir / "outer" / "inner" / "deep.zip").read_bytes(), deep, "the third level stays a file")
+        self.assertFalse((self.dir / "outer" / "inner" / "deep").exists())
+        self.assertFalse(outer.exists() or (self.dir / "outer" / "inner.zip").exists(), "both extracted ones deleted")
+
+    def test_each_archive_with_its_inner_ones_before_the_next(self):
+        a = self.dir / "a.zip"
+        a.write_bytes(self.zip_bytes({"a-in.zip": self.zip_bytes({"a.bin": os.urandom(2_000)})}))
+        b = self.dir / "b.zip"
+        b.write_bytes(self.zip_bytes({"b-in.zip": self.zip_bytes({"b.bin": os.urandom(90_000)})}))
+        calls = self.extract([b, a])
+        self.assertEqual([c[0] for c in calls], ["a.zip", "a-in.zip", "b.zip", "b-in.zip"])
+        self.assertEqual(calls[2][1], ["b.zip"], "a.zip and a-in.zip deleted before b.zip started")
+        self.assertTrue((self.dir / "a" / "a-in" / "a.bin").is_file() and (self.dir / "b" / "b-in" / "b.bin").is_file())
+
+    def test_a_broken_inner_archive_is_left_and_the_rest_still_done(self):
+        outer = self.dir / "pack.zip"
+        outer.write_bytes(self.zip_bytes({"broken.zip": b"not a zip" * 100,
+                                          "good.zip": self.zip_bytes({"good.txt": b"ok"})}))
+        self.extract([outer])
+        self.assertEqual(len(self.res["errors"]), 1)
+        self.assertIn("extract broken.zip", self.res["errors"][0])
+        self.assertTrue((self.dir / "pack" / "broken.zip").is_file(), "left as it is")
+        self.assertEqual((self.dir / "pack" / "good" / "good.txt").read_bytes(), b"ok")
+
+    def test_only_what_the_archive_unpacked_is_looked_at(self):
+        """Without a folder per archive, the files already beside it are not its
+        contents: an archive that was there before is not touched."""
+        old = self.dir / "already-here.zip"
+        old.write_bytes(self.zip_bytes({"old.txt": b"old"}))
+        outer = self.dir / "outer.zip"
+        outer.write_bytes(self.zip_bytes({"inner.zip": self.zip_bytes({"inner.txt": b"in"})}))
+        calls = self.extract([outer], dict(self.eff, extract_into_folder=False))
+        self.assertEqual([c[0] for c in calls], ["outer.zip", "inner.zip"])
+        self.assertTrue(old.is_file() and not (self.dir / "old.txt").exists(), "the archive already there is not extracted")
+        self.assertEqual((self.dir / "inner.txt").read_bytes(), b"in")
 
 
 class RunJobTests(unittest.TestCase):

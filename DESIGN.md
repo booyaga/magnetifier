@@ -107,6 +107,13 @@ run downstream.
 - **Post-processing never retries.** Extraction is one attempt per method
   with a timeout; a corrupt archive is left as it is and reported, never
   looped on.
+- **Archives inside archives: two levels, fixed** (0.5.1). The archives an
+  extracted archive wrote are extracted too, right after it, and no
+  further: a pack of packs is common, deeper nesting is rare and is how
+  decompression bombs are built. Only what that extraction wrote counts
+  (the folder is listed before and after), so an archive that was already
+  beside it is never touched, and nothing is tried twice. A depth per rule
+  belongs to "archives as containers" (Planned, 2).
 - **Backups are snapshots, and an update is a pull.** `backup` copies the
   store with SQLite's `VACUUM INTO`, which reads one consistent snapshot
   while `run` keeps writing, and checks the copy before older ones go.
@@ -173,7 +180,8 @@ decisions are above.
    closed) or containers (unpack, keep only the listed types, route the
    kept files by type, discard the rest); all parts of a wanted archive
    selected together; incomplete sets rejected before download; nested
-   archives to a set depth.
+   archives to a depth set per rule (two levels for every torrent since
+   0.5.1).
 3. The first run on a Linux box. The installers exist (0.2.2), and CI runs
    the tests, the e2e and `install.sh` on Ubuntu (0.3.0); a real
    Transmission on Linux has not been tried yet.

@@ -39,7 +39,7 @@ order and the reasoning are in `DESIGN.md`; the next steps, with their
 designs and traps, in `PLAN.md`; the rules for working on it are in
 `AGENTS.md`. Contributions are wanted, and `AGENTS.md` says how.
 
-State of the project (version 0.5.1): working, tested with 262 unit tests
+State of the project (version 0.5.1): working, tested with 266 unit tests
 and an end-to-end run against a fake Transmission (in which a real hook
 process turns one download down), both run on Linux and Windows for every
 push, the page in a browser, real crawls of the DHT (a night of crawling
@@ -62,7 +62,7 @@ config.py               rules.toml: settings sections, the shipped blacklist, ru
 store.py                SQLite: every torrent seen, its decision, the tried flag, your labels, the rule versions
 transmission.py         Transmission RPC (urllib, no dependency)
 own_transmission.py     magnetifier's own Transmission: the pinned release, its install, start and stop
-post.py                 after a download: move by type, extract once, clean up
+post.py                 after a download: move by type, extract (two levels), clean up
 hookrun.py              hooks: your own programs, run with JSON on stdin; the exit code is the verdict
 probe.py                what fetching only the small files of a torrent costs, piece by piece
 webui.py                the page's JSON API, served by `run`
@@ -135,7 +135,8 @@ AGENTS.md               the goal, what must hold, how to check work, how to cont
    the smallest first (one try per method, with a timeout; never retried,
    so nothing gets stuck on a corrupt file), each deleted with all its
    parts as soon as it has extracted, so a nearly full disk unpacks as many
-   as it can. Then the torrent is
+   as it can. Archives that an archive unpacked are extracted too, right
+   after it (two levels; one found deeper stays a file). Then the torrent is
    removed from Transmission with its data, and the torrent's folder with
    any leftovers (`.part` stubs of deselected files, padding, the rest) is
    deleted from the staging folder. Downloads with no progress for
@@ -563,7 +564,11 @@ archive is still tried. A torrent's archives
 are extracted one at a time, the smallest first (a multi-part archive
 counted with all its parts), and with `delete_archives` each is deleted
 as soon as it has extracted, before the next one starts: on a nearly full
-disk as many as possible get unpacked. Multi-part archives (`.part1.rar`,
+disk as many as possible get unpacked. The archives that one unpacked
+(only what it wrote, not what was already beside it) are extracted the
+same way right after it, before the next of the torrent's own; an archive
+inside those stays a file, so a pack of packs is opened and a deeper
+nesting is not followed. Multi-part archives (`.part1.rar`,
 `.r00`, `.7z.001`) are recognised and all parts are deleted after a
 successful extraction. After a successful move the torrent is removed from
 Transmission with `delete-local-data` and the torrent's own folder under
@@ -785,12 +790,13 @@ python magnetifier.py hook before_download ubuntu-24.04.1-desktop-amd64.iso.torr
 
 ## What was and was not tested
 
-- Unit tests (259, `tests/`): tokenizer and keywords, the blacklist, file
+- Unit tests (266, `tests/`): tokenizer and keywords, the blacklist, file
   filters and rule evaluation; bencode, magnet and `.torrent` parsing;
   `rules.toml` read/write/reload and refusals; the store and its
   migration; post-processing with real files in temporary folders (moves
   by type, structure kept or flattened, collisions, extraction with one
-  attempt per method, multi-part deletion, cleanup); the engine against a
+  attempt per method, smallest first, archives inside archives (two levels,
+  not three), multi-part deletion, cleanup); the engine against a
   fake Transmission (metainfo and magnet paths, rejection, `nometa`,
   `done` with and without post-processing, stall, a wait in
   Transmission's own queue (no stall, logged once), seed mode, `gone`,
