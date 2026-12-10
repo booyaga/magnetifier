@@ -72,7 +72,7 @@ from store import (ACTIVE, ALL_DECISIONS, IN_TRANSMISSION, UNTRIED, WAKE_FROM, K
                    Stored, sizes_hash)
 from transmission import Transmission, TransmissionError
 
-__version__ = "0.5.0"
+__version__ = "0.5.1"
 
 # Decisions for which a torrent's info dict is kept in the store (a rule took it).
 KEEP_INFO = {"pending", "queued", "waiting", "judging"}

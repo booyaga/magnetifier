@@ -5,7 +5,9 @@ the staging folder.
 
 Every step is tried once. An archive that will not extract with the one or
 two methods available is left as it is and noted; nothing is retried later.
-Only paths inside the staging folder are ever deleted.
+Archives are extracted one at a time, the smallest first, each deleted as
+soon as it has extracted. Only paths inside the staging folder are ever
+deleted, apart from archives that have been extracted.
 
 Two hooks run here (see hookrun.py): after_download before anything moves
 (no: the torrent is removed with its data), after_move when the files have
@@ -213,12 +215,30 @@ def _effective(job: PostJob, downloads: dict, cfg_dir: str = "") -> dict:
     }
 
 
+def archive_size(path: Path) -> int:
+    """What an archive takes on disk, all its parts together."""
+    total = 0
+    for p in [path, *companion_parts(path)]:
+        try:
+            total += p.stat().st_size
+        except OSError:
+            pass
+    return total
+
+
 def _extract_moved(targets: list[Path], eff: dict, res: dict) -> None:
+    """Extracts the archives among `targets` one at a time, the smallest first
+    (all its parts counted), and deletes each with its parts as soon as it has
+    extracted, so a nearly full disk unpacks as many as it can. One that fails
+    is left as it is; the others are still tried."""
+    firsts = []
     for target in targets:
-        if not target.is_file():
-            continue
-        kind, first, stem = archive_kind(target.name)
-        if not kind or not first:
+        if target.is_file():
+            kind, first, stem = archive_kind(target.name)
+            if kind and first:
+                firsts.append((archive_size(target), str(target), target, stem))
+    for _, _, target, stem in sorted(firsts):
+        if not target.is_file():        # deleted with another archive's parts
             continue
         into = target.parent / stem if eff["extract_into_folder"] else target.parent
         ok, method, err = extract_archive(target, into, eff["extract_timeout"])

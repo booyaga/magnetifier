@@ -134,6 +134,69 @@ class ExtractTests(unittest.TestCase):
         self.assertEqual((ok, err), (False, "zipfile: timed out after 7s"))
 
 
+class ExtractOrderTests(unittest.TestCase):
+    """Several archives in one torrent: one at a time, the smallest first (all
+    parts counted), each deleted as soon as it has extracted, and one that
+    fails does not stop the rest."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+        self.eff = {"extract_into_folder": True, "extract_timeout": 60, "delete_archives": True}
+
+    def zip(self, name: str, size: int) -> Path:
+        p = self.dir / name
+        with zipfile.ZipFile(p, "w", zipfile.ZIP_STORED) as zf:
+            zf.writestr(f"{p.stem}.bin", os.urandom(size))
+        return p
+
+    def test_smallest_first_each_deleted_before_the_next(self):
+        big, small, mid = self.zip("big.zip", 300_000), self.zip("small.zip", 1_000), self.zip("mid.zip", 50_000)
+        bad = self.dir / "bad.zip"
+        bad.write_bytes(b"not a zip" * 2000)            # 18 KB: between small and mid
+        archives = [big, bad, small, mid]
+        seen = []
+        real = post.extract_archive
+
+        def watching(path, into, timeout):
+            seen.append((path.name, sorted(a.name for a in archives if a.exists())))
+            return real(path, into, timeout)
+
+        res = {"extracted": [], "deleted": [], "errors": []}
+        (self.dir / "notes.txt").write_text("not an archive")
+        with unittest.mock.patch.object(post, "extract_archive", watching), \
+                unittest.mock.patch.object(post, "find_tool", lambda *n: None):
+            post._extract_moved([big, bad, self.dir / "notes.txt", small, mid], self.eff, res)
+        self.assertEqual([n for n, _ in seen], ["small.zip", "bad.zip", "mid.zip", "big.zip"])
+        self.assertEqual(seen[1][1], ["bad.zip", "big.zip", "mid.zip"], "small.zip deleted before the next started")
+        self.assertEqual(seen[3][1], ["bad.zip", "big.zip"], "mid.zip deleted before big.zip started")
+        self.assertEqual([Path(x["archive"]).name for x in res["extracted"]], ["small.zip", "mid.zip", "big.zip"])
+        self.assertEqual(res["deleted"], [str(small), str(mid), str(big)])
+        self.assertEqual(len(res["errors"]), 1)
+        self.assertIn("extract bad.zip", res["errors"][0])
+        self.assertTrue(bad.exists(), "the one that failed is left as it is")
+        for a in (small, mid, big):
+            self.assertTrue((self.dir / a.stem / f"{a.stem}.bin").is_file(), a.name)
+
+    def test_size_counts_every_part(self):
+        for n, size in (("set.part1.rar", 10), ("set.part2.rar", 5000), ("set.r00", 70), ("other.rar", 100)):
+            (self.dir / n).write_bytes(b"x" * size)
+        self.assertEqual(post.archive_size(self.dir / "set.part1.rar"), 5080)
+        self.assertEqual(post.archive_size(self.dir / "other.rar"), 100)
+        order = []
+
+        def failing(path, into, timeout):
+            order.append(path.name)
+            return False, "", "not tried in this test"
+
+        res = {"extracted": [], "deleted": [], "errors": []}
+        with unittest.mock.patch.object(post, "extract_archive", failing):
+            post._extract_moved([self.dir / n for n in ("set.part1.rar", "set.part2.rar", "set.r00", "other.rar")],
+                                self.eff, res)
+        self.assertEqual(order, ["other.rar", "set.part1.rar"], "a small first part with large others comes later")
+
+
 class RunJobTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

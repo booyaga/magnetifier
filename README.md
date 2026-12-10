@@ -39,7 +39,7 @@ order and the reasoning are in `DESIGN.md`; the next steps, with their
 designs and traps, in `PLAN.md`; the rules for working on it are in
 `AGENTS.md`. Contributions are wanted, and `AGENTS.md` says how.
 
-State of the project (version 0.5.0): working, tested with 259 unit tests
+State of the project (version 0.5.1): working, tested with 261 unit tests
 and an end-to-end run against a fake Transmission (in which a real hook
 process turns one download down), both run on Linux and Windows for every
 push, the page in a browser, real crawls of the DHT (a night of crawling
@@ -131,9 +131,11 @@ AGENTS.md               the goal, what must hold, how to check work, how to cont
    `when_done = "seed"`, finished seeding), an `after_download` hook may
    still turn it down, which removes it with its data. Otherwise the files
    are moved: each by its type to its route or the destination, or the
-   whole torrent folder as it is. Archives are extracted (one try per method, with a timeout;
-   never retried, so nothing gets stuck on a corrupt file), and deleted
-   with all their parts when the extraction worked. Then the torrent is
+   whole torrent folder as it is. Archives are extracted one at a time,
+   the smallest first (one try per method, with a timeout; never retried,
+   so nothing gets stuck on a corrupt file), each deleted with all its
+   parts as soon as it has extracted, so a nearly full disk unpacks as many
+   as it can. Then the torrent is
    removed from Transmission with its data, and the torrent's folder with
    any leftovers (`.part` stubs of deselected files, padding, the rest) is
    deleted from the staging folder. Downloads with no progress for
@@ -555,11 +557,16 @@ Transmission. Name collisions are handled per `on_collision`. Extraction:
 zip and tar with Python's own modules, then 7z as the second method; rar
 with unrar, then 7z; 7z with 7z. Each method is run once, with
 `extract_timeout`; a failure leaves the archive as it is and is reported
-on the page. Multi-part archives (`.part1.rar`, `.r00`, `.7z.001`) are
-recognised and all parts are deleted after a successful extraction. After
-a successful move the torrent is removed from Transmission with
-`delete-local-data` and the torrent's own folder under the staging folder
-is removed; magnetifier never deletes outside that folder.
+on the page, and the next archive is still tried. A torrent's archives
+are extracted one at a time, the smallest first (a multi-part archive
+counted with all its parts), and with `delete_archives` each is deleted
+as soon as it has extracted, before the next one starts: on a nearly full
+disk as many as possible get unpacked. Multi-part archives (`.part1.rar`,
+`.r00`, `.7z.001`) are recognised and all parts are deleted after a
+successful extraction. After a successful move the torrent is removed from
+Transmission with `delete-local-data` and the torrent's own folder under
+the staging folder is removed; apart from archives that have been
+extracted, magnetifier never deletes outside that folder.
 
 ## Hooks
 
@@ -609,7 +616,7 @@ no hooks.
 What a hook gets (fields are only ever added, never renamed):
 
 ```json
-{"hook": "before_download", "magnetifier": {"version": "0.5.0"},
+{"hook": "before_download", "magnetifier": {"version": "0.5.1"},
  "torrent": {"infohash": "…", "name": "…", "size": 1234, "files_known": true,
              "files": [{"index": 0, "path": "…", "size": 1234, "type": "iso", "wanted": true}]},
  "rule": {"name": "linux-iso", "label": "", "action": "download"},
