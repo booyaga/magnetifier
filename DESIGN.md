@@ -134,6 +134,42 @@ run downstream.
   given), a host name the server knows (against DNS rebinding) and no
   foreign origin, and the page refuses to be framed. On a box that others
   can reach, bind it to `127.0.0.1` and use an SSH tunnel.
+- **The setups wrap the program; they do not change it** (0.6.0). The
+  Windows setup, the tray, the Linux setup and its menu only call what
+  exists: the commands, `config.load_config` and `save_config`,
+  `install.sh`. The installed copy has the repository's layout, so
+  everything that resolves "next to `magnetifier.py`" works there
+  unchanged. `install.sh` and `install.ps1` stay for scripts.
+- **Windows: a per-user setup that brings its own Python and
+  Transmission** (0.6.0). Python's embeddable package (3.14, pinned; 3.13
+  no longer gets Windows builds) and the pinned Transmission daemon go
+  into the setup, so it works offline and asks nothing first. Per user,
+  without administrator rights, because the store and `rules.toml` live
+  in the program's folder, which must be writable; Program Files is out.
+  Inno Setup builds it: free for this use, and its own installer has a
+  portable mode, so the build installs nothing on the build machine. The
+  launcher is a few lines of C# compiled with the compiler that comes with
+  Windows (.NET Framework 4), so a build needs no SDK. An update knows
+  which files to remove from the list of files each version ships
+  (`.package-files`). Uninstalling keeps the user's data unless they say
+  otherwise. The setup is not signed (a certificate costs money), so
+  SmartScreen warns.
+- **The tray stops `run` as a terminal would** (0.6.0). It has no console
+  of its own, so for Ctrl+Break it attaches to its child's console for a
+  moment (`AttachConsole`, `GenerateConsoleCtrlEvent`) and detaches; `run`
+  then stops in order, its Transmission included. A kill comes only after
+  90 seconds. Its window is a hidden top-level one, not a message-only
+  one, because only those hear that Windows is signing out. ctypes and
+  the standard library only, like the rest. No notifications when a
+  download finishes; the page has the list.
+- **Linux: whiptail through subprocess, plain questions without it**
+  (0.6.0). whiptail is on Debian and Ubuntu by default, needs no Python
+  package, and answers on stderr; the same questions work as plain
+  prompts, which is also how CI answers them from a pipe. The service
+  stays `install.sh`'s unit; the setup's choices (crawl only, the ordered
+  stop, the limits of a server install) go into a drop-in, so either can
+  change without the other. The page's address goes into `rules.toml`,
+  not the unit, so `run` from a terminal behaves as the service does.
 
 ## Facts the design rests on
 

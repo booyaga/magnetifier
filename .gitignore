@@ -20,3 +20,7 @@ capture/
 .venv/
 .claude/
 __pycache__/
+# the Windows setup's build (windows/build.py) and the icons the tray draws
+.tools/
+dist/
+windows/icons/

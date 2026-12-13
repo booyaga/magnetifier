@@ -39,7 +39,7 @@ order and the reasoning are in `DESIGN.md`; the next steps, with their
 designs and traps, in `PLAN.md`; the rules for working on it are in
 `AGENTS.md`. Contributions are wanted, and `AGENTS.md` says how.
 
-State of the project (version 0.5.1): working, tested with 266 unit tests
+State of the project (version 0.6.0): working, tested with 310 unit tests
 and an end-to-end run against a fake Transmission (in which a real hook
 process turns one download down), both run on Linux and Windows for every
 push, the page in a browser, real crawls of the DHT (a night of crawling
@@ -50,7 +50,9 @@ Transmission 4.1.4 on Windows: in 0.2.2 a Transmission of the user's, in
 official torrents went from the rules through Transmission into their
 destination folders). It has not yet run on a Linux box against a real
 Transmission; that is next. Python 3.11 or newer, standard library only.
-GPL-3.0-or-later (0.4.1 and earlier: MIT).
+Since 0.6.0 a setup program for Windows (with the tray) and a setup with
+questions for Linux (with a menu). GPL-3.0-or-later (0.4.1 and earlier:
+MIT).
 
 ## Layout
 
@@ -70,15 +72,20 @@ web/index.html          the page (one file, no build step)
 hooks/echo.py           the smallest hook: answers as it is told (for trying the contract)
 hooks/ask-model.py      a hook that asks a model of yours; its settings: hooks/ask-model.example.toml
 install.sh, install.ps1 the installers for Linux and Windows (see "Setting it up")
+windows/                the Windows setup and tray: tray.pyw (the icon and menu), traycore.py (starts and stops run),
+                        launcher.cs (magnetifier.exe), magnetifier.iss (Inno Setup), setup_steps.py (its steps),
+                        build.py (builds the setup), make_icons.py (the icons, drawn by code), magnetifier.cmd
+linux/                  setup.sh and setup.py (the setup with questions), menu.py (the menu), tui.py (whiptail or plain questions)
 rules.example.toml      the example settings and rules; copied to rules.toml on the first run (rules.toml is yours and not in Git)
 fixtures/sample.jsonl   eleven made-up torrents (fake hashes) for the tests and the fakes
-tests/                  unit tests:  python -m unittest discover -s tests   (259 tests, about a minute)
+tests/                  unit tests:  python -m unittest discover -s tests   (310 tests, about two minutes)
 tools/fake_transmission.py  a stand-in for Transmission's RPC that "downloads" to a folder (and for its daemon)
 tools/own_check.py      run with the real pinned daemon in a scratch folder: started, checked, stopped (nothing downloaded)
 tools/fake_firehose.py  publishes a JSON-lines file over ZeroMQ, like magnetico would
 tools/e2e.py            fake feed -> magnetifier -> fake Transmission -> files on disk, checks everything
 tools/demo.py           the page with moving fake data:  python tools/demo.py --port 5190
-.github/workflows/ci.yml  the unit tests, the e2e, both installers and the pinned Transmission (built, started, stopped) on Linux and Windows, for every push
+.github/workflows/ci.yml  the unit tests, the e2e, both installers and the pinned Transmission (built, started, stopped) on Linux and Windows,
+                        the Windows setup (built, installed, tested, uninstalled) and the Linux setup with its service, for every push
 requirements.txt        pyzmq, only needed for a zmq:// outside feed and the fake firehose (so for the e2e)
 DESIGN.md               the decisions, what is planned, what will bite
 PLAN.md                 the next steps in order, each with its design, acceptance test and traps
@@ -147,6 +154,13 @@ AGENTS.md               the goal, what must hold, how to check work, how to cont
 
 ## Setting it up
 
+The short way, since 0.6.0: on Windows, the setup program, which brings
+its own Python and magnetifier's own Transmission and puts magnetifier in
+the notification area ("Windows: the setup and the tray"); on Linux,
+`bash linux/setup.sh`, which asks a few questions and does the rest
+("Linux: the setup with questions, and the menu"). Both do what the
+installers below do, and the program they install is the same.
+
 Two installers do the same job on both systems: a venv, your `rules.toml`
 (copied from the example), a check of what the machine has, and the
 commands to run next. With `--transmission` (`-Transmission` on Windows)
@@ -214,6 +228,115 @@ On Windows, the first `run` may bring up a Windows Firewall prompt for
 Python because the crawler opens a UDP socket, and one for
 transmission-daemon ("Transmission"). The crawler and the downloads work
 whichever way they are answered.
+
+### Windows: the setup and the tray
+
+`magnetifier-<version>-setup.exe` (on the release page, with its
+`.sha256`) installs magnetifier for your Windows user, without
+administrator rights, into `%LOCALAPPDATA%\Programs\magnetifier`. It
+brings what it needs: Python (3.14, the embeddable package from
+python.org) and magnetifier's own Transmission (4.1.4, as `transmission
+install` puts it in place; its licence and source are next to the setup).
+Nothing else is installed in Windows. Its questions: the folder; whether
+the page may be opened from other devices on your network (by default
+only on this PC, `127.0.0.1:5190`); start with Windows (on); a Start
+menu entry (on); a desktop icon (off); the `magnetifier` command on your
+PATH, for a terminal (off). A new `rules.toml` is the example with
+magnetifier's own Transmission, the page as chosen, and finished downloads
+into `library\` in that folder.
+
+The program is unsigned, so Windows SmartScreen may warn before it runs
+("More info", then "Run anyway"). The first time magnetifier runs, Windows
+may ask whether `python.exe` and `transmission-daemon.exe` may accept
+connections; allowing them lets other peers reach you, and downloading
+works either way.
+
+`magnetifier.exe` puts a magnet in the notification area: red while
+magnetifier runs, grey when it is stopped, grey with a red mark after an
+error. It starts `run` without a window, its output into `run.log` in
+the folder (the one before kept as `run.log.1`), and its tooltip says how
+many torrents the store holds and how many are downloading. A right-click
+opens the menu: Open the page (also a double-click), Open the downloads
+folder, Stop / Start magnetifier, Start with Windows (a tick), Open the
+magnetifier folder (`rules.toml`, the logs), and Quit, which stops
+magnetifier in order (it stores what it has and stops its Transmission,
+which can take a few seconds) before the icon goes. When Windows signs you
+out, the tray stops it the same way. If `run` ends by itself, the tray
+starts it again, up to three times in ten minutes; then the icon shows
+the error and a message names `run.log`. A second start of
+`magnetifier.exe` opens the page (or starts magnetifier when it is
+stopped). If the page's port already answers when
+the tray starts (another magnetifier runs), it starts nothing and says so.
+The tray's own messages go into `tray.log`.
+
+Running the setup again, or a newer one, updates the copy: it stops
+magnetifier in order, makes a `backup` of the store, copies `rules.toml`
+to `backups\rules.toml.before-<version>`, replaces the program's files
+(and removes the ones the new version no longer has), and keeps your
+settings, the store, the logs and the downloads. "Start with Windows"
+stays as you last set it in the tray. Uninstalling (Windows' "Installed
+apps") stops magnetifier, removes the program, the Start menu entry,
+start with Windows and the PATH entry, and then asks whether to delete
+your data too: `rules.toml`, the store, the backups, the logs and what was
+downloaded into that folder. The answer it suggests is no. Downloads that
+went to a folder elsewhere are never touched.
+
+The folder has the repository's layout plus `magnetifier.exe`, `python\`,
+`bin\magnetifier.cmd` and `transmission\4.1.4\`, so everything in this
+README applies to it: `bin\magnetifier.cmd find debian` runs a command,
+`rules.toml` is next to `magnetifier.py`. To move a copy you ran from a
+clone into it, quit the tray, copy your `rules.toml` and
+`magnetifier.sqlite3` into the folder, and start it again.
+
+The setup is built with `python windows/build.py` on Windows (it fetches
+the pinned Python, Inno Setup and Transmission into `.tools\`, checks their
+sizes and hashes, and writes `dist\`); CI builds it, installs it silently,
+runs the tests with the Python it brings, and uninstalls it, for every
+push. `magnetifier.exe` is a few lines of C# (`windows/launcher.cs`);
+the tray is `windows/tray.pyw` and `windows/traycore.py`.
+
+### Linux: the setup with questions, and the menu
+
+In the folder you cloned or unpacked:
+
+```
+bash linux/setup.sh
+```
+
+It installs in place, as `install.sh` does (and calls `install.sh` for that
+part), after these questions, which are dialogs when `whiptail` is there
+(on Debian and Ubuntu it is) and plain questions otherwise: the checks
+(Python, its venv, free space, the ports), download or crawl only
+(`--dry-run`), magnetifier's own Transmission (it offers to `apt-get` what
+the build needs), the archive tools (`p7zip-full`, and `unrar` where apt
+has it), the page (this machine only, the local network, or off; the
+port), where finished downloads go (`library`), and a systemd service with,
+if you like, a nightly backup of the store (the newest three are kept) and
+the commands `magnetifier` and `magnetifier-menu` in `/usr/local/bin`. A
+summary comes before anything changes. `sudo` is asked for once, in the
+terminal, when a step needs it; without it, those steps are skipped and
+named.
+
+The service is `install.sh`'s unit plus a drop-in,
+`/etc/systemd/system/magnetifier.service.d/mode.conf`, that holds crawl
+only or not, the ordered stop (90 seconds) and the limits of a server
+install: it may write only in its folder and the download folders. The
+page and the destination go into `rules.toml`, through the same writer as
+the page's, after a copy of the file into `backups/`. Everything the setup
+does goes into `setup-<time>.log`. Run it again to change an answer, or to
+update after a `git pull`: it offers what is set now as the defaults, and
+restarts the service.
+
+`magnetifier-menu` (or `python3 linux/menu.py`) is a menu over the
+commands: the status (the service and the page's figures), a search of the
+store, the newest torrents, what is downloading and what has finished,
+start / stop / restart (without a service: run in this terminal, Ctrl+C
+returns), the log as it grows, `rules.toml` in your editor followed by
+`check`, a backup now, `transmission status`, `check`, and how to open
+the page through an SSH tunnel. Each entry runs one command and shows its
+output.
+
+`install.sh` and its options stay as they are, for scripts.
 
 ### Transmission
 
@@ -348,6 +471,11 @@ can then be deleted.
 To go back, check out the older version (`git log` lists them) and copy
 the backup back in ("The store"): an older version does not know what a
 newer one added to the store.
+
+A copy the Windows setup installed is updated by running the newer setup
+("Windows: the setup and the tray"); it does steps 1, 2 and 4 itself. On
+Linux, after the `git pull`, `bash linux/setup.sh` again (Enter keeps
+every answer) restarts the service on the new version.
 
 ## The page
 
@@ -790,7 +918,7 @@ python magnetifier.py hook before_download ubuntu-24.04.1-desktop-amd64.iso.torr
 
 ## What was and was not tested
 
-- Unit tests (266, `tests/`): tokenizer and keywords, the blacklist, file
+- Unit tests (310, `tests/`): tokenizer and keywords, the blacklist, file
   filters and rule evaluation; bencode, magnet and `.torrent` parsing;
   `rules.toml` read/write/reload and refusals; the store and its
   migration; post-processing with real files in temporary folders (moves
@@ -897,6 +1025,28 @@ python magnetifier.py hook before_download ubuntu-24.04.1-desktop-amd64.iso.torr
   one try and none within five minutes in another; with `dht.bootstrap`,
   which `run` has written since, after 30 and 90 seconds. The same tests
   found the fault in Transmission 4.1.4 described under "Transmission".
+- In 0.6.0, the setups. The tray's process control through a stand-in
+  for `run`, from a process without a console as the tray is: the ordered
+  stop by Ctrl+Break, the kill after the timeout, an exit by itself, the
+  output file and its rotation, the restart limit, the autostart entry
+  (under a test key), one tray per `rules.toml` and `--quit`, the icon's
+  self-test; the setup's own steps (which files an update removes, never
+  one outside the folder; the new `rules.toml`; the PATH entry); the Linux
+  setup's and menu's questions through a stand-in whiptail and as plain
+  prompts, what the setup reads from an installed system (the VPS pack's
+  unit included) and the units and commands it writes. On Windows 10 by
+  hand: the setup built, installed silently into a scratch folder, the
+  tray started with `run` (the page answered) and stopped in order in under
+  a second, the setup run again over the running copy (magnetifier
+  stopped in order, the store and `rules.toml` backed up, a file the older
+  version had removed, the user's files kept), start with Windows and the
+  PATH entry set and then removed by the uninstaller exactly as they were,
+  a silent update keeping the tray's "Start with Windows" either way, and
+  the uninstaller keeping the data and leaving no program file or
+  `__pycache__` behind. The whole unit suite passes with the Python the
+  setup brings (3.14). Not tested yet: the setup's wizard clicked through
+  by a person, a real download through an installed copy, the Linux
+  setup outside CI, and the firewall and SmartScreen prompts.
 - Not tested: a real run on Linux (CI runs the tests, the e2e,
   `install.sh` and the own Transmission's build and start on Ubuntu, but
   no download, p7zip, unrar or systemd), a real daemon ending with a

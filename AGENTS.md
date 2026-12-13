@@ -63,6 +63,9 @@ written down in `DESIGN.md`, not by accident.
   exception is `transmission install`: it fetches the pinned Transmission
   release from Transmission's own GitHub page and checks its size and
   hash, and only when the user runs it (directly or through an installer).
+  The build of the Windows setup (`windows/build.py`) fetches its pinned
+  inputs the same way; it is a build tool, not the app, and the setup it
+  makes fetches nothing.
 - **The page is one file**, `web/index.html`, no build step, no framework.
   Every setting in `rules.toml` must be editable on the page, and the page
   must work without a login on a box on the user's own network. What stands
@@ -120,7 +123,9 @@ written down in `DESIGN.md`, not by accident.
   `transmission.py`, `own_transmission.py` (the pinned Transmission: its
   install, start and stop), `post.py`, `hookrun.py`, `probe.py`,
   `magnetifier.py` (engine and commands), `webui.py`, `web/index.html`,
-  and the shipped hooks in `hooks/`.
+  and the shipped hooks in `hooks/`. The setups are apart from the program:
+  `windows/` (the setup and the tray) and `linux/` (the setup with
+  questions and the menu). They call the program; it never calls them.
 - Keep the shape: a new capability is a new module or a new section of
   `rules.toml` with defaults, a page section, tests, and a paragraph in the
   README. If it changes a decision above, a paragraph in `DESIGN.md` too.
@@ -144,10 +149,14 @@ python tools/own_check.py                # run with the real pinned daemon (afte
 ```
 
 They must pass before a pull request is opened; the last one when your
-change touches magnetifier's own Transmission. GitHub Actions runs the
-first two and both installers on Ubuntu and Windows for every push and
-pull request, and `transmission install` with `tools/own_check.py` on
-both; a change that passes on one system only is not done. If your change touches
+change touches magnetifier's own Transmission. For a change to the Windows
+setup or tray, also build it (`python windows/build.py --worktree`) and
+install it silently into a scratch folder (`/VERYSILENT /DIR=...`).
+GitHub Actions runs the first two and both installers on Ubuntu and
+Windows for every push and pull request, `transmission install` with
+`tools/own_check.py` on both, the Windows setup (built, installed, tested,
+uninstalled) and the Linux setup with its service; a change that passes on
+one system only is not done. If your change touches
 Transmission or the DHT, say whether you ran it against the real thing; most
 of the project has only been proven against the fakes and short real
 crawls, and that is a fact to state, not hide. Do not run long or

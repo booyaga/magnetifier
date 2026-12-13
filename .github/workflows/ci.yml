@@ -60,3 +60,92 @@ jobs:
         run: python magnetifier.py transmission install
       - name: run starts, checks and stops it
         run: python tools/own_check.py
+
+  # The Windows setup: built (windows/build.py), installed silently into a
+  # temporary folder, then from the installed copy: the command, the tray's
+  # self-test, the unit tests with the Python it brings, its own Transmission
+  # started and stopped by run, and the uninstaller.
+  windows-setup:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: build the setup
+        run: python windows/build.py
+      - name: install it, silently, for this user
+        run: |
+          $setup = (Get-ChildItem dist\magnetifier-*-setup.exe).FullName
+          $app = Join-Path $env:RUNNER_TEMP "magnetifier"
+          $p = Start-Process $setup -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DIR=$app", "/TASKS=", "/LOG=$env:RUNNER_TEMP\setup.log" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { Get-Content "$env:RUNNER_TEMP\setup.log" -Tail 40; exit 1 }
+          "APP=$app" >> $env:GITHUB_ENV
+      - name: the command and the tray
+        run: |
+          & "$env:APP\bin\magnetifier.cmd" --version
+          if ($LASTEXITCODE) { exit 1 }
+          & "$env:APP\python\python.exe" "$env:APP\magnetifier.py" transmission status
+          if ($LASTEXITCODE) { exit 1 }
+          $p = Start-Process "$env:APP\magnetifier.exe" -ArgumentList "--selftest" -Wait -PassThru
+          exit $p.ExitCode
+      - name: unit tests with the Python it brings
+        working-directory: ${{ env.APP }}
+        run: .\python\python.exe -m unittest discover -s tests
+      - name: its own Transmission, started, checked and stopped by run
+        run: '& "$env:APP\python\python.exe" "$env:APP\tools\own_check.py"'
+      - name: uninstall
+        run: |
+          $p = Start-Process "$env:APP\unins000.exe" -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait -PassThru
+          Start-Sleep -Seconds 5
+          if ($p.ExitCode -ne 0 -or (Test-Path "$env:APP\magnetifier.py")) { exit 1 }
+          Get-ChildItem $env:APP -Recurse -Name
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-setup
+          path: dist/
+          retention-days: 7
+
+  # The Linux setup, its questions answered from a pipe (MAGNETIFIER_PLAIN=1):
+  # crawl only, the page on this machine, the systemd service with the backup
+  # timer and the commands. Then a second pass with every default, which must
+  # keep all of it, and the menu, scripted. magnetifier's own Transmission is
+  # not built here (the own-transmission job builds it).
+  linux-setup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: the archive tools, so that the setup does not ask for them
+        run: sudo apt-get update -q && sudo apt-get install -y -q p7zip-full unrar
+      - name: first pass
+        # go on, crawl only, no own Transmission, this machine only, port and folder as offered,
+        # a service, both extras, do it, and Enter on the last screen
+        run: printf '%s\n' y 2 n 1 "" "" y "" y "" | MAGNETIFIER_PLAIN=1 bash linux/setup.sh
+      - name: the service, its drop-in, the extras and the page
+        run: |
+          systemctl is-active magnetifier
+          grep -- '--dry-run' /etc/systemd/system/magnetifier.service.d/mode.conf
+          systemctl is-enabled magnetifier-backup.timer
+          magnetifier --version
+          test -x /usr/local/bin/magnetifier-menu
+          for i in $(seq 30); do curl -sf http://127.0.0.1:5190/api/status > status.json && break; sleep 2; done
+          python3 -c 'import json; s = json.load(open("status.json")); assert s["dry"] is True, s; print("page:", s["version"], "crawl only")'
+      - name: second pass, every default
+        run: printf '\n%.0s' $(seq 40) | MAGNETIFIER_PLAIN=1 bash linux/setup.sh
+      - name: still the same
+        run: |
+          systemctl is-active magnetifier
+          grep -- '--dry-run' /etc/systemd/system/magnetifier.service.d/mode.conf
+          ls backups/rules.toml.before-setup-*
+          for i in $(seq 30); do curl -sf http://127.0.0.1:5190/api/status > status.json && break; sleep 2; done
+          python3 -c 'import json; s = json.load(open("status.json")); assert s["dry"] is True, s'
+      - name: the menu (status, check, quit)
+        run: |
+          printf '%s\n' 1 "" 11 "" 13 | MAGNETIFIER_PLAIN=1 python3 linux/menu.py | tee menu.txt
+          grep -q "Service: active" menu.txt
+          grep -q "crawl only" menu.txt
+      - name: the setup's logs
+        if: always()
+        run: cat setup-*.log || true

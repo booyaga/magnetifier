@@ -35,6 +35,12 @@ is dropped from section 10, since a pinned Transmission gives the control
 it was meant to give. Its first real run found relative folders in
 `rules.toml` taken from the folder `run` was started in; fixed.
 
+Updated on 8 December 2026 after 0.5.0: the goal of 0.6.0 is a way in for
+people who do not use a terminal on Windows and a friendlier one on Linux:
+a setup program and a tray launcher for Windows, an installer with dialogs
+in the terminal and a menu for Linux (section 1b). The program itself stays
+as it is.
+
 ## How to use this plan
 
 - One step per branch and pull request, in the order below unless a reason
@@ -280,8 +286,312 @@ Traps, for whoever touches it next:
 - `run` writes `dht.bootstrap` from `[crawler] bootstrap` before every
   start; Transmission reads it only when it starts.
 
-Still open: the real run on Linux (section 2), with the build on the box,
-and the VPS pack's switch for downloads (outside the repository).
+On Linux: a full run on a VPS (the daemon built there, downloads on, run
+as a systemd service) worked on 8 December 2026. What it showed still
+belongs in README (section 2).
+
+## 1b. 0.6.0: setup and tray for Windows, terminal setup and menu for Linux
+
+Built on 13 December 2026, with the user's picks (Transmission bundled
+into the setup; the rest as below). Where the build went another way
+than this plan:
+
+- Python 3.14 (3.14.11) in the setup, not 3.13: 3.13 no longer gets
+  Windows builds (3.13.18 has none). The whole unit suite passes on it.
+- The setup is `magnetifier-<version>-setup.exe`; Inno Setup 7.1.1.
+- The Linux setup writes the page's address into `rules.toml`, not into the
+  drop-in, so a `run` from the terminal behaves as the service does. A
+  `--web` in an existing unit (the VPS pack's) is read as the default.
+- A silent install does not start the tray (`skipifsilent`); a silent
+  update keeps "Start with Windows" as the tray last set it.
+- Notifications when a download finishes: none.
+- `linux/` ships in the Windows copy too (its tests run there).
+
+Tested here: the tray's process control (an ordered stop by Ctrl+Break
+from a process without a console, the kill after the timeout, an exit by
+itself), single instance and `--quit`, the icons; the setup built, a
+silent install, the tray with `run` and the page, an update over a running
+copy (stopped in order, the store and `rules.toml` backed up, a dropped
+file removed, user files kept), start with Windows and PATH set and
+removed again exactly, a silent update keeping the tray's autostart
+choice, an uninstall keeping the data; the unit suite with the bundled
+Python. Not yet: the wizard clicked through, a real download through an
+installed copy, the Linux setup outside CI, and the user's Linux box.
+
+Decided on 8 December 2026. Four new ways in, one release (0.6.0):
+
+1. Windows: a setup program, `magnetifier-setup-0.6.0.exe`, that brings
+   its own Python, so nothing has to be installed first.
+2. Windows: a launcher, `magnetifier.exe`, that lives in the tray.
+3. Linux: an installer with dialogs in the terminal (`whiptail`).
+4. Linux: an interactive menu in the terminal over the existing commands.
+   Windows users have the page and the tray, so there is no Windows menu.
+
+The rule for all four: the program stays as it is. The commands,
+`rules.toml` and its schema, the files and folders next to
+`magnetifier.py`, the page, `install.ps1` and `install.sh` (and their
+options) and the store do not change for them. The new pieces only call
+what exists: `magnetifier.py` commands, `config.load_config` and
+`save_config` (as the page and the installers already do), `install.sh`.
+If one of them needs something the program lacks, that is a change of
+direction and goes here first.
+
+### Where the new files go
+
+```
+windows/
+  tray.pyw            the tray: icon, menu, starts and stops run (ctypes, standard library)
+  traycore.py         what the tray does without the icon: start, stop, status, autostart (tested)
+  launcher.cs         magnetifier.exe: starts python\pythonw.exe tray.pyw; carries the icon
+  magnetifier.iss     the Inno Setup script
+  build.py            builds dist\magnetifier-setup-<version>.exe from what git holds at HEAD
+  make_icons.py       writes the .ico files (running, stopped, error) from code
+linux/
+  setup.sh            a short shim: finds python3 3.11 or newer, then runs setup.py
+  setup.py            the installer with dialogs (standard library)
+  menu.py             the menu; installed as the command magnetifier-menu
+  tui.py              whiptail through subprocess, with plain prompts as the fallback
+tests/test_traycore.py, tests/test_tui.py
+```
+
+The build's downloads and output (`.tools/`, `dist/`) go into
+`.gitignore`. `run.log` and `setup-<time>.log` are already covered by its
+`*.log`. Binaries are never committed. The setup program is attached to the GitHub
+Release, with its `.sha256`.
+
+### 1. The Windows setup program
+
+Built with Inno Setup (free; its license allows this use), driven by
+`windows/build.py`. The same script runs on this PC and in CI:
+
+1. `git archive HEAD` into a staging folder: the program as it is.
+2. The Python 3.13 "embeddable package" from python.org, pinned by size and
+   sha256 in `build.py`, unpacked into `python\`. It has `pythonw.exe`,
+   `ctypes`, `sqlite3`, `lzma` and `tomllib`; it has no pip and no venv,
+   and needs neither.
+3. Transmission: `magnetifier.py transmission install` on the build
+   machine (the pinned MSI, checked by hash), and its files are bundled
+   into `transmission\4.1.4\`. The setup then works offline, and no msiexec
+   runs on the user's PC. GPL: `COPYING` and `SOURCE.txt` go with it (the
+   MSI holds no license file; SOURCE.txt names the source).
+   The alternative is to run `transmission install` during setup (a 23 MB
+   download then). Bundling is my pick.
+4. `launcher.cs` compiled with the C# compiler that comes with Windows'
+   .NET Framework 4 (`csc.exe`, so nothing to download), with the icon and
+   the version in the file.
+5. Inno Setup, pinned and unpacked into `.tools\` (its installer's
+   `/PORTABLE=1`), compiles `magnetifier.iss`.
+
+The installed folder has the repository's layout plus two things, so
+everything that resolves "next to `magnetifier.py`" works unchanged:
+
+```
+%LOCALAPPDATA%\Programs\magnetifier\
+  magnetifier.exe         the launcher
+  python\                 the bundled Python
+  magnetifier.py, ...     the program, as in the repository
+  windows\tray.pyw ...
+  transmission\4.1.4\     the bundled daemon
+  rules.toml, magnetifier.sqlite3, backups\, transmission\config\, library\   (the user's; made at first start or by the wizard)
+```
+
+The setup:
+
+- Is per user, without administrator rights (`PrivilegesRequired=lowest`).
+  The folder must be writable, because the store and `rules.toml` live
+  there, so Program Files is out.
+- Has a wizard with three choices: the folder; the page on this PC only
+  (`127.0.0.1`, default) or on the local network; start with Windows
+  (default on). It also offers a Start-menu entry, a desktop icon (off),
+  and the command `magnetifier` on the user's PATH (off; a `magnetifier.cmd`
+  that calls `python\python.exe magnetifier.py %*`).
+- Makes `rules.toml` from the example only when there is none, then sets
+  `own = true`, the url on 9092, `destination = "library"` and the chosen
+  `web`, as the VPS pack did.
+- On an update: asks the tray to stop magnetifier in order
+  (`magnetifier.exe --quit`, which waits), runs `backup`, copies `rules.toml`
+  to `backups\rules.toml.before-<version>`, replaces only the program's
+  files (and removes those the new version no longer has, from the old
+  version's manifest), then starts the tray again.
+- Uninstalls by stopping magnetifier the same way, then removing the
+  program, the Start-menu and autostart entries and the PATH entry. It asks
+  whether to delete the user's data as well (default: keep). Inno Setup only
+  removes what it installed.
+
+### 2. The tray launcher
+
+`magnetifier.exe` starts `python\pythonw.exe windows\tray.pyw`. Only one
+tray runs (a named mutex); a second start opens the page instead.
+
+- Starts `python\python.exe magnetifier.py run` as a child, without a window
+  (`CREATE_NO_WINDOW`, `CREATE_NEW_PROCESS_GROUP`). Its output goes to
+  `run.log`, with the previous one kept as `run.log.1`.
+- Stops it in order with Ctrl+Break, as a terminal would. The tray has no
+  console of its own, so it attaches to the child's
+  (`AttachConsole(pid)`), sends `CTRL_BREAK_EVENT` to its group, and
+  detaches. `run` then stops its own Transmission (`transmission-stop`
+  `closed`). It waits up to 90 seconds; only then does it kill the child.
+- The icon has three states: running, stopped, error. The tooltip shows a
+  status line from `/api/status` every 10 seconds (torrents in the store,
+  downloads active).
+- The menu: Open page; Open downloads folder; Start / Stop; Start with
+  Windows (a tick; `HKCU\...\Run`); Open folder (logs, rules); Quit (stops
+  in order, then exits).
+- If `run` ends by itself (exit code 3 when its Transmission quit, or a
+  crash): it restarts up to three times in ten minutes, then the error
+  icon and a balloon naming `run.log`. Port 5190 already answering at
+  start (another `run`) means the page opens and nothing starts.
+- Windows logging off or shutting down: the tray's window (a hidden
+  top-level window, not a message-only one, which gets no broadcasts)
+  handles `WM_QUERYENDSESSION` and `WM_ENDSESSION` by stopping in order.
+
+`traycore.py` holds everything except the icon and the menu, so the unit
+tests drive it with a stand-in for `run`: start, ordered stop, kill after
+the timeout, restart limit, single instance, autostart entry. `tray.pyw
+--selftest` creates the icon, removes it and exits 0, for CI.
+
+### 3. The Linux installer with dialogs
+
+`bash linux/setup.sh` in the unpacked or cloned folder. It installs in
+place, as `install.sh` does. `install.sh` and its options stay as they are
+for scripts and CI. The shim refuses without a terminal and names
+`install.sh` instead. With `whiptail` (on Debian and Ubuntu by default)
+the questions are dialogs; without it, plain questions. The screens, in
+order:
+
+1. What will happen, and the checks: python3 3.11 or newer with `venv`;
+   free space; whether the ports (5190, 9092, 51424) are free.
+2. Download, or crawl only (`--dry-run`).
+3. magnetifier's own Transmission (default yes): it shows the missing
+   build packages and offers `apt-get install` for them. The build shows
+   the percentages `transmission install` prints, in a gauge.
+4. The archive tools: offers `p7zip-full`, and `unrar` where apt has it.
+5. The page: this machine only (default), the local network, or off; the
+   port.
+6. Where finished downloads go (default `library`).
+7. A systemd service (default yes). Optional extras: a nightly backup
+   timer (keep 3), and the commands `magnetifier` and `magnetifier-menu`
+   in `/usr/local/bin`.
+8. A summary, then the work, with its log in `setup-<time>.log`.
+
+What it does is what `install.sh` does: it calls `install.sh` with
+`--transmission` and `--service` as chosen. Settings go through
+`config.save_config`, after a copy into `backups/`. Crawl-only is a
+systemd drop-in (`magnetifier.service.d/mode.conf`), so the unit stays
+`install.sh`'s; the drop-in also carries `--web` and, from the VPS pack,
+`ProtectSystem=strict`, `ReadWritePaths=` the folder and the destination,
+`PrivateTmp`, `NoNewPrivileges` and `KillMode=mixed`. Run again, it
+reads the current choices and offers them as the defaults: that is how to
+change them, or to update after a `git pull`.
+
+`sudo` is asked for once in the plain terminal (`sudo -v`) before the
+first dialog that needs it, because a password prompt cannot sit behind a
+whiptail screen. Without sudo, the steps that need it are skipped and
+named.
+
+### 4. The Linux menu
+
+`magnetifier-menu`, or `python3 linux/menu.py`. One screen, each entry
+one existing command, its output in a scrolling box:
+
+- Status: the service and `/api/status`, in a few lines.
+- Search the store (`find WORDS`); newest; downloads (`find --decision
+  download`, `--decision finished`).
+- Start, stop, restart the service. Without a service: run in this
+  terminal (Ctrl+C returns to the menu).
+- Follow the log (`journalctl -u magnetifier -f`, or the log file).
+- Edit `rules.toml` in `$EDITOR` (`nano` when unset), then `check`. A
+  refusal is shown; `run` reloads a good file by itself.
+- Back up now; magnetifier's own Transmission (`transmission status`);
+  `check`; how to reach the page through an SSH tunnel.
+
+`tui.py` is shared by the installer and the menu. The unit tests drive
+both with a stand-in `whiptail` (a script that answers from a list) and
+with the plain-prompt fallback.
+
+### CI
+
+- `windows-setup` (windows-latest): `build.py`, then a silent install into
+  a temporary folder (`/VERYSILENT /DIR=...`). Then the bundled Python
+  runs `check` and `tools/own_check.py`, and `tray.pyw --selftest`. A
+  silent update over it must keep `rules.toml` and the store. A silent
+  uninstall must leave the data. The `.exe` and its `.sha256` are kept as
+  the job's artifact.
+- `linux-setup` (ubuntu-latest, which has systemd and sudo without a
+  password): `setup.sh` with the stand-in whiptail. One pass without a
+  service; one with the service, the backup timer and the commands. It
+  checks the unit, the drop-in and the page, then `menu.py` with scripted
+  choices.
+- A tag `v0.6.0` starts a release job (`contents: write` for that job
+  only) that attaches the setup program and its `.sha256` to the GitHub
+  Release. Making the release is outward-facing: only when asked.
+
+### The order of work
+
+1. `windows/traycore.py` and its tests, then `tray.pyw` (one step:
+   the tray works from a source checkout with any Python).
+2. `launcher.cs`, `make_icons.py`, `build.py`, `magnetifier.iss`; the
+   local build and a silent install into a scratch folder.
+3. The `windows-setup` CI job.
+4. `linux/tui.py` and its tests, then `setup.py` and `setup.sh`.
+5. `linux/menu.py`.
+6. The `linux-setup` CI job; README ("Windows: setup and tray", "Linux:
+   setup and menu"), DESIGN, `__version__` 0.6.0. Then the commit, and the
+   push and the release when asked.
+
+### Testing it
+
+- Windows, here: the local build, then an install into a scratch folder
+  with its own ports in its `rules.toml` (9196, 51428, 5195), so it does not
+  meet the PC's own setup. The tray started, a real download from the
+  section 11 recipe, an ordered stop, an update over it, an uninstall.
+  Nothing runs at Windows start during the tests; the autostart tick is
+  tested and removed.
+- Linux: CI, then the user on a Linux box. On a box that already runs the
+  service (the VPS), `setup.sh` in that folder is an update of that
+  install. That is a real test of the update path, and the unit stays
+  the same.
+
+### Traps
+
+- The embeddable Python's `python313._pth` decides `sys.path`. With it, the
+  script's own folder may not be on the path, and `PYTHONPATH` is
+  ignored. Add the install folder (`..`) to the `._pth`, and check that
+  `import config` works from `tray.pyw` and from `magnetifier.py`.
+- Windows Firewall asks the first time the bundled `python.exe` (the
+  crawler's UDP, and the page when it is on the network) and
+  `transmission-daemon.exe` listen. They are new paths, so it asks again
+  even where it was answered for the old ones. A per-user setup cannot add
+  firewall rules; the wizard's last page says what the prompts are.
+  Downloading works either way.
+- SmartScreen warns about an unsigned setup program ("unknown publisher").
+  Signing costs money; not planned. Antivirus programs sometimes flag new
+  unsigned launchers; keep `launcher.cs` small and readable, and say so in
+  README.
+- Inno Setup's own "close applications" (Restart Manager) would end
+  `python.exe` without the ordered stop. Use `magnetifier.exe --quit` first
+  and leave Restart Manager as the fallback.
+- `AttachConsole` fails while the tray is attached to another console. Do
+  one stop at a time, and `FreeConsole` before and after.
+- The PC's own setup in the repository folder keeps working as it does.
+  The setup program installs elsewhere and never touches it. Moving one's
+  data into the installed copy is a copy of `rules.toml` and the store
+  (README says how), not something the setup does unasked.
+- `whiptail` sizes: fit the dialogs to `tput lines` and `cols`; long output
+  goes into a `--scrolltext` box, never a message box.
+
+### Open, the user's call (user-visible)
+
+My picks are above. Still to settle:
+
+- The tray's menu entries and the status line.
+- The wizard's questions and their defaults: page on this PC only;
+  start with Windows on.
+- Whether the uninstaller's "delete my data" defaults to keep.
+- Notifications when a download finishes: a balloon, off by default, or
+  none.
+- Bundling Transmission into the setup program, or fetching it during
+  setup.
 
 ## 2. The first run on Linux
 
