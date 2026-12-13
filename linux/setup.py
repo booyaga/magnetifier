@@ -151,12 +151,17 @@ def split_web(web: str) -> tuple[str, int]:
     return kind, int(port) if port.isdigit() else PORT
 
 
-def checks(state: State, disk_free: int, port_free=ot.port_free) -> tuple[str, list[str]]:
+def has_ensurepip() -> bool:
+    """Whether this Python can make a venv (Debian puts ensurepip into pythonX.Y-venv)."""
+    return importlib.util.find_spec("ensurepip") is not None
+
+
+def checks(state: State, disk_free: int, port_free=ot.port_free, venv=has_ensurepip) -> tuple[str, list[str]]:
     """The first screen's text, and the packages Python itself is missing."""
     lines, packages = [], []
     v = sys.version_info
     lines.append(f"Python {v.major}.{v.minor} ({sys.executable}): fine")
-    if importlib.util.find_spec("ensurepip") is None and not (state.root / ".venv" / "bin" / "python").exists():
+    if not venv() and not (state.root / ".venv" / "bin" / "python").exists():
         packages.append(f"python{v.major}.{v.minor}-venv")
         lines.append(f"Python's venv is missing: python{v.major}.{v.minor}-venv will be installed")
     gb = disk_free / 1024 ** 3
@@ -173,13 +178,13 @@ def checks(state: State, disk_free: int, port_free=ot.port_free) -> tuple[str, l
 
 
 def ask(ui: UI, state: State, disk_free: int | None = None, which=shutil.which,
-        build_problems=ot.build_problems, apt_has=None) -> Choices:
+        build_problems=ot.build_problems, apt_has=None, venv=has_ensurepip) -> Choices:
     c = Choices(dry=state.dry, own=state.own, web=state.web or "", destination=state.destination,
                 service=state.service or not state.has_rules, backup_timer=state.backup_timer or not state.has_rules,
                 commands=state.commands or not state.has_rules)
     if disk_free is None:
         disk_free = shutil.disk_usage(state.root).free
-    text, c.packages = checks(state, disk_free)
+    text, c.packages = checks(state, disk_free, venv=venv)
     if not ui.yesno(text + "\n\nGo on?"):
         raise Cancelled()
     if c.packages and not (state.apt and state.sudo):

@@ -171,9 +171,11 @@ class TestSetupQuestions(unittest.TestCase):
             setattr(s, k, v)
         return s
 
-    def ask(self, ui: UI, state, missing=(), have=("7z", "unrar")):
+    def ask(self, ui: UI, state, missing=(), have=("7z", "unrar"), venv=True):
+        """The machine is given, not read: this Python's own ensurepip (the Windows
+        setup's Python has none) must not change the answers."""
         return lsetup.ask(ui, state, disk_free=50 * 1024 ** 3, which=lambda t: t if t in have else None,
-                          build_problems=lambda: list(missing), apt_has=lambda _: True)
+                          build_problems=lambda: list(missing), apt_has=lambda _: True, venv=lambda: venv)
 
     def test_all_defaults_in_plain_prompts(self):
         ui, shown = plain([""] * 12)
@@ -213,6 +215,18 @@ class TestSetupQuestions(unittest.TestCase):
         ui, _ = plain([""] * 8)
         c = self.ask(ui, self.state(systemd=False))
         self.assertEqual((c.service, c.backup_timer, c.commands, c.needs_sudo), (False, False, False, False))
+
+    def test_a_missing_venv_is_installed_or_stops_the_setup(self):
+        v = sys.version_info
+        ui, shown = plain([""] * 12)
+        c = self.ask(ui, self.state(), venv=False)
+        self.assertEqual(c.packages, [f"python{v.major}.{v.minor}-venv"])
+        self.assertTrue(c.needs_sudo)
+        self.assertTrue(any("venv is missing" in s for s in shown))
+        ui, shown = plain(["", ""])          # go on, then the message
+        with self.assertRaises(Cancelled):
+            self.ask(ui, self.state(apt=False), venv=False)
+        self.assertTrue(any("no apt-get with sudo" in s for s in shown))
 
 
 class TestSetupFiles(unittest.TestCase):

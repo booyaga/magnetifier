@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import ntpath
 import os
 import shutil
 import sys
@@ -134,7 +135,8 @@ def new_settings(root: Path, web: str | None) -> bool:
 # --------------------------------------------------------------------------
 
 def _norm(p: str) -> str:
-    return os.path.normcase(os.path.normpath(os.path.expandvars(p.strip().strip('"')))) if p.strip() else ""
+    """A PATH entry as Windows compares it (ntpath, so the tests agree on Linux)."""
+    return ntpath.normcase(ntpath.normpath(ntpath.expandvars(p.strip().strip('"')))) if p.strip() else ""
 
 
 def path_entries(value: str) -> list[str]:

@@ -39,7 +39,7 @@ order and the reasoning are in `DESIGN.md`; the next steps, with their
 designs and traps, in `PLAN.md`; the rules for working on it are in
 `AGENTS.md`. Contributions are wanted, and `AGENTS.md` says how.
 
-State of the project (version 0.6.0): working, tested with 310 unit tests
+State of the project (version 0.6.0): working, tested with 311 unit tests
 and an end-to-end run against a fake Transmission (in which a real hook
 process turns one download down), both run on Linux and Windows for every
 push, the page in a browser, real crawls of the DHT (a night of crawling
@@ -78,7 +78,7 @@ windows/                the Windows setup and tray: tray.pyw (the icon and menu)
 linux/                  setup.sh and setup.py (the setup with questions), menu.py (the menu), tui.py (whiptail or plain questions)
 rules.example.toml      the example settings and rules; copied to rules.toml on the first run (rules.toml is yours and not in Git)
 fixtures/sample.jsonl   eleven made-up torrents (fake hashes) for the tests and the fakes
-tests/                  unit tests:  python -m unittest discover -s tests   (310 tests, about two minutes)
+tests/                  unit tests:  python -m unittest discover -s tests   (311 tests, about two minutes)
 tools/fake_transmission.py  a stand-in for Transmission's RPC that "downloads" to a folder (and for its daemon)
 tools/own_check.py      run with the real pinned daemon in a scratch folder: started, checked, stopped (nothing downloaded)
 tools/fake_firehose.py  publishes a JSON-lines file over ZeroMQ, like magnetico would
@@ -918,7 +918,7 @@ python magnetifier.py hook before_download ubuntu-24.04.1-desktop-amd64.iso.torr
 
 ## What was and was not tested
 
-- Unit tests (310, `tests/`): tokenizer and keywords, the blacklist, file
+- Unit tests (311, `tests/`): tokenizer and keywords, the blacklist, file
   filters and rule evaluation; bencode, magnet and `.torrent` parsing;
   `rules.toml` read/write/reload and refusals; the store and its
   migration; post-processing with real files in temporary folders (moves
