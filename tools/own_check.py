@@ -79,12 +79,20 @@ def main() -> int:
         check(s.get("download-queue-enabled") is False and s.get("seed-queue-enabled") is False,
               "its own queues are off")
         check(s.get("dht-enabled") is True, "the DHT is on")
-        try:
-            status = json.loads(urllib.request.urlopen(f"http://{WEB}/api/status", timeout=10).read())
+        # run starts the page after its Transmission answers, so the page may need a moment
+        status, error = None, None
+        page_deadline = time.monotonic() + 15
+        while status is None and time.monotonic() < page_deadline and run.poll() is None:
+            try:
+                status = json.loads(urllib.request.urlopen(f"http://{WEB}/api/status", timeout=10).read())
+            except OSError as e:
+                error = e
+                time.sleep(0.5)
+        if status is not None:
             t = status["transmission"]
             check(t["ok"] and t["own"] and t["pinned"] == ot.VERSION, f"the page: {t}")
-        except OSError as e:
-            check(False, f"the page answered ({e})")
+        else:
+            check(False, f"the page answered ({error})")
         web = f"http://127.0.0.1:{RPC_PORT}/transmission/web/"
         try:
             page = urllib.request.urlopen(web, timeout=10).read()
